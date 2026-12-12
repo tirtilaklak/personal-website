@@ -200,17 +200,32 @@ const saveTitles = {
   macSync:'Mac changes received'
 };
 
-function activityRecord(event) {
-  if (!event.id) return null;
-  const task = ['addTask','editTask','approveTask'].includes(event.type);
-  const key = task ? 'work' : 'graph';
-  const id = board.rowAliases?.[key]?.[event.id] || event.id;
-  const record = (task ? board.tasks : board.facts).find(row => String(row.id) === String(id));
-  if (!record) return null;
-  const label = task ? record.brief : event.type === 'addProject' ? record.object :
-    event.type === 'recordDecision' || event.type === 'recordOutcome' ? record.object.split('\n')[0] :
-    [record.subject,record.relation,record.object].join(' ');
-  return {record,task,label};
+function activityRecord(model, kind, id, type) {
+  if (!model || !privateGraphId.test(String(id)) || !['graph','work'].includes(kind)) return null;
+  const factId = kind === 'graph' ? graphResolvedFactId(model, String(id)) : '';
+  const record = kind === 'work' ? resolveBoardTask(model, id) :
+    model.facts.find(row => graphId(row) === factId);
+  if (!record || !privateGraphId.test(String(record.id))) return null;
+  const label = kind === 'work' ? record.brief : type === 'addProject' ? record.object :
+    record.relation === graphDecisionRelation || graphOutcomeRelation.test(record.relation) ? record.object.split('\n')[0] :
+    graphClaim(record);
+  return {record,kind,label};
+}
+
+function activityDetails(model, event) {
+  const changes = event.type === 'macSync' ? event.changes : null;
+  const summary = [changes?.facts, changes?.tasks].map((amount, index) =>
+    Number.isSafeInteger(amount) && amount > 0 ? count(amount, index === 0 ? 'fact' : 'task') : ''
+  ).filter(Boolean).join(' and ');
+  const kind = ['addTask','editTask','approveTask'].includes(event.type) ? 'work' : 'graph';
+  const items = event.type === 'macSync' ?
+    (Array.isArray(changes?.items) ? changes.items : []) : [{kind,id:event.id}];
+  const records = new Map();
+  for (const item of items) {
+    const match = activityRecord(model, item?.kind, item?.id, event.type);
+    if (match) records.set(match.kind + ':' + match.record.id, match);
+  }
+  return {summary, records:[...records.values()]};
 }
 
 function openSaveHistory() {
@@ -235,13 +250,25 @@ function openSaveHistory() {
     const time = el('time','card-meta',format.format(new Date(event.at))); time.dateTime = event.at;
     point.append(el('strong','',saveTitles[event.type] || 'Workspace updated'),time);
     row.append(point);
-    const match = activityRecord(event);
-    if (match) {
-      const target = button(clip(match.label,165),'history-link', () => {
+    const {summary,records} = activityDetails(board, event);
+    if (summary) row.append(el('p','card-meta',summary));
+    for (const match of records) {
+      const label = clip(match.label,165);
+      const target = button(label,'history-link', () => {
+        const current = activityRecord(board, match.kind, match.record.id, event.type);
+        if (!current) {
+          const unavailable = el('p','card-meta','Record unavailable.');
+          unavailable.tabIndex = -1;
+          target.replaceWith(unavailable);
+          unavailable.focus();
+          return;
+        }
         panel.close();
-        if (match.task) openTaskById(match.record.id, {project:match.record.project});
-        else openGraph({project:match.record.projects.length===1 ? match.record.projects[0] : '',fact:match.record.id});
+        const {record} = current;
+        if (current.kind === 'work') openTaskById(record.id, {project:record.project});
+        else openGraph({project:record.projects.length===1 ? record.projects[0] : '',fact:record.id});
       });
+      target.setAttribute('aria-label', 'Open ' + (match.kind === 'work' ? 'task ' : 'fact ') + label);
       row.append(target);
     }
     if (event.via === 'admin') row.append(el('small','card-meta','Website admin'));
