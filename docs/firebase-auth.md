@@ -28,6 +28,37 @@ Firebase login/session persistence and password changes with reauthentication.
 `app/admin/page.tsx` renders the client panel without loading private content.
 Do not replace server authorization with an email-only or client-only guard.
 
+## HPMA inside the admin
+
+This section describes the integration in this branch. Opening `/admin` loads the sign-in shell. After the verified owner signs in,
+the owner can switch between HPMA and the website editor. The project board
+and context graph live in HPMA's private database. The public repository
+contains their interface assets.
+
+1. The [admin panel](../app/admin/panel.tsx) mounts the HPMA frame for the
+   verified owner. The frame asks its parent for a board read or an edit.
+   The [parent](../scripts/hpma-frame-transport.js) checks the message's
+   origin and sending window, obtains a Firebase ID token, and sends it as a
+   bearer token to the same-origin admin API. The frame receives the result.
+2. The [server proxy](../lib/hpma-admin-proxy.mjs) calls the same
+   [owner verifier](../lib/firebase-auth.ts) as the website editor. It forwards
+   an accepted request to the fixed private HPMA host. It sends the owner's
+   ID token for the HPMA owner check and a separate server-side Sites service
+   token for the private host. The deployment supplies that service token
+   through the `HPMA_SITE_SERVICE_TOKEN` secret binding.
+3. The private HPMA service independently verifies the owner before returning
+   the board or applying an edit. A successful edit returns its save receipt.
+   The proxy marks responses private and disables caching.
+
+While a save is unconfirmed, its tab keeps the submitted draft in session
+storage so the owner can retry it. Signing out or losing owner access clears
+that draft. Switching between HPMA and the editor keeps it available.
+
+GitHub controls source changes. The Firebase account controls access to the
+editor. Publishing a source change to the existing domain requires access to
+its Sites project. The [local tests](../tests/hpma-admin.mjs) exercise the
+proxy and frame protocol with test credentials.
+
 ## Evidence and remaining checks
 
 Historical local crypto/mock-key tests reportedly accepted a valid verified
