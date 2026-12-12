@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta name="robots" content="noindex,nofollow">
+  <meta name="referrer" content="no-referrer">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#f6f5f0">
+  <title>HPMA · Projects</title>
+  <link rel="stylesheet" href="./style.css">
+  <link rel="stylesheet" href="./graph.css">
+  <script src="./graph.js" defer></script>
+  <script src="./board-model.js" defer></script>
+  <script src="./decisions.js" defer></script>
+  <script src="./save-state.js" defer></script>
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to workspace</a>
+  <div class="workspace">
+    <aside class="sidebar">
+      <a class="brand" href="/admin#board" aria-label="HPMA home"><span class="emblem" aria-hidden="true"><i></i><i></i><i></i><i></i></span>HPMA</a>
+      <nav aria-label="Workspace views" class="view-nav">
+        <button id="nav-board" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M12 9h6m-6 4h4"/></svg>
+          Projects
+        </button>
+        <button id="nav-graph" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="5" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="m7.3 10.9 9.4-4.8m-9.4 7 9.4 4.8"/></svg>
+          Context graph
+        </button>
+      </nav>
+      <div class="side-projects" id="side-projects" hidden>
+        <h2 class="side-title">Your projects</h2>
+        <nav id="projects" aria-label="Your projects"></nav>
+      </div>
+      <div class="private"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>Private workspace</div>
+    </aside>
+    <main id="main" tabindex="-1">
+      <header class="topline">
+        <nav id="breadcrumb" aria-label="Breadcrumb">Workspace</nav>
+        <div class="sync">
+          <button id="sync-history" class="sync-history" type="button" aria-label="Connection and recent saves" disabled><span id="sync-label" role="status">Opening workspace…</span></button>
+          <button class="icon-btn" id="refresh" type="button" aria-label="Refresh workspace" title="Refresh workspace">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 8a8 8 0 1 0 .15 7.7M20 3v5h-5"/></svg>
+          </button>
+        </div>
+      </header>
+      <div id="notice" class="notice" role="status" hidden></div>
+      <div class="mobile-filter" id="mobile-filter" hidden><label for="mobile-project">Project</label><select id="mobile-project"></select></div>
+      <div class="page-head">
+        <div class="page-title"><h1 id="heading" tabindex="-1">Projects</h1><p class="summary" id="summary" hidden></p></div>
+        <div class="head-actions">
+          <button type="button" id="secondary" class="button" hidden></button>
+          <button type="button" id="primary" class="button primary" hidden></button>
+        </div>
+      </div>
+      <div class="toolbar" id="toolbar" hidden>
+        <label class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.4 15.4 4.6 4.6"/></svg><input type="search" id="search" aria-label="Search workspace"></label>
+        <div id="tools"></div>
+      </div>
+      <div id="content" aria-busy="true"></div>
+    </main>
+  </div>
+  <dialog id="dialog" aria-labelledby="dialog-title"><form id="editor">
+    <div class="dialog-head">
+      <h2 id="dialog-title"></h2>
+      <button type="button" id="close" class="icon-btn" aria-label="Close dialog">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+    <div id="fields"></div>
+    <div id="form-alert" class="form-alert" role="alert" hidden></div>
+    <div class="dialog-foot"><button type="button" id="cancel" class="button">Close</button><button id="submit" type="submit" class="button primary">Save</button></div>
+  </form></dialog>
+</body>
+</html>
