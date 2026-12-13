@@ -22,7 +22,7 @@ test('only the verified tokens and supported command go to the fixed HPMA site',
  let called=false;
  const result=await proxyHpma(req,'edit',{...deps,fetchUpstream:async(url,options)=>{
     called=true;assert.equal(url,'https://musa-hpma.milkytangerine64.chatgpt.site/api/admin/edit');
-    assert.equal(options.method,'POST');assert.equal(options.redirect,'error');
+    assert.equal(options.method,'POST');assert.equal(options.redirect,'manual');
     assert.deepEqual(options.headers,{'Content-Type':'application/json','OAI-Sites-Authorization':'Bearer private-test-token','X-HPMA-Firebase-Token':'synthetic-owner-id'});
     assert.deepEqual(JSON.parse(options.body),edit);
     return Response.json({error:'Workspace changed.'},{status:409,headers:{'Set-Cookie':'do-not-forward','X-Secret':'fixture'}});
@@ -38,6 +38,53 @@ test('board can be read, while arbitrary large bodies, destinations and actions 
  assert.equal((await proxyHpma(request('board',{x:'a'.repeat(260)}),'board',deps)).status,413);
  assert.equal((await proxyHpma(request('edit',{revision:'1',action:{type:'deleteDatabase'}}),'edit',deps)).status,400);
 });
+test('a redirected response stays on the private HPMA host and never reaches the browser',async()=>{
+  for (const status of [301,302,303,307,308]) {
+    let calls=0;
+    const result=await proxyHpma(request('board'),'board',{...deps,fetchUpstream:async(url,opts)=>{
+      calls++;
+      assert.equal(new URL(url).origin,'https://musa-hpma.milkytangerine64.chatgpt.site');
+      assert.equal(opts.redirect,'manual');
+      return Response.json({private:'synthetic'},{status,headers:{Location:'https://example.invalid/redirect'}});
+    }});
+    assert.equal(result.status,502);assert.equal(calls,1);
+    assert.equal(result.headers.get('Location'),null);
+    assert.deepEqual(await result.json(),{error:'The private HPMA connection was redirected.'});
+  }
+});
+test('private service denials stay distinct from a rejected website login', async () => {
+  const website = await proxyHpma(request('board'), 'board', {...deps, authorizeAdmin:async()=>false});
+  assert.equal(website.status, 403);
+  assert.equal((await website.json()).error, 'Sign in with the verified website owner account.');
+  for (const status of [401,403]) {
+    const privateService = await proxyHpma(request('board'), 'board', {...deps,
+      fetchUpstream:async()=>new Response('private service detail', {status})});
+    assert.equal(privateService.status, 403);
+    const denial = await privateService.json();
+    assert.equal(denial.code, 'hpma_service_access');
+    assert.match(denial.error, /private HPMA service denied this website/);
+    assert.doesNotMatch(denial.error, /private service detail/);
+  }
+});
+
+test('the embedded app clears the private view and explains which connection failed', async () => {
+  const source = await readFile(new URL('../public/admin/hpma-ui/save-state.js', import.meta.url), 'utf8');
+  const element = {replaceChildren() {}, remove() {}};
+  const ui = {location:new URL(origin + '/admin'), board:{}, edit:{}, needsRepaint:false, newestRequest:0, hpmaFrameRevoked:false,
+    $:()=>element, render() {}, syncStatus(text) {ui.status=text;}, notify(text) {ui.message=text;}};
+  const lose = runInNewContext(source + '\nloseWorkspaceAccess', ui);
+  const message = 'The private HPMA service denied this website’s connection.';
+  lose({code:'hpma_service_access', message});
+  assert.equal(ui.board, undefined);
+  assert.equal(ui.status, 'HPMA connection denied');
+  assert.equal(ui.message, message);
+  ui.board={};
+  lose();
+  assert.equal(ui.board, undefined);
+  assert.equal(ui.status, 'Sign-in required');
+  assert.equal(ui.message, 'Sign in to your website admin and reload.');
+});
+
 test('the iframe bundle contains only UI and never ships the owner relay', async () => {
  const directory = new URL('../public/admin/hpma-ui/', import.meta.url);
  const names = await readdir(directory);

@@ -38,6 +38,7 @@ const assets = await Promise.all([...files].map(async file => {
     content = change(content, "'use strict';\n", '');
     content = change(content, "fetch(path, {cache: 'no-store', credentials: 'same-origin', ...opts})",
       'requestFromAdmin(path, opts)');
+    content = change(content, 'loseWorkspaceAccess();', 'loseWorkspaceAccess(err);');
     content = change(content, 'new URL(location.pathname, location.origin)', 'new URL(adminPath, location.origin)');
     content = change(content, 'a.href = routeHash(destination, scope);',
       'a.href = adminWorkspaceHref(routeHash(destination, scope));');
@@ -46,6 +47,12 @@ const assets = await Promise.all([...files].map(async file => {
     content = changeCalls(content, 'history.back()', 'frameRouteBack()');
     content = client + '\nlistenForAdminRoute();\n' + content;
   } else if (file === 'save-state.js') {
+    content = change(content, 'function loseWorkspaceAccess() {', 'function loseWorkspaceAccess(err) {');
+    content = change(content, 'loseWorkspaceAccess(); return;', 'loseWorkspaceAccess(err); return;');
+    content = change(content, "  syncStatus('Sign-in required');\n  notify('Sign in with your HPMA owner account and reload.', true);",
+      "  const serviceDenied = err?.code === 'hpma_service_access';\n" +
+      "  syncStatus(serviceDenied ? 'HPMA connection denied' : 'Sign-in required');\n" +
+      "  notify(serviceDenied ? err.message : 'Sign in to your website admin and reload.', true);");
     content = change(content, 'function retainSave(pending) {',
       'function retainSave(pending) {\n  if (hpmaFrameRevoked) { pendingSave = null; paintPendingSave(); return; }');
     content = change(content, 'if (pendingLoaded) return;', 'if (hpmaFrameRevoked || pendingLoaded) return;');
