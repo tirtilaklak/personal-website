@@ -122,6 +122,31 @@ function requestFromAdmin(path, opts = {}) {
 
 
 listenForAdminRoute();
+// The portfolio hosts the graph under /admin, including links opened in a new tab.
+function appendAdminDecisionLinks(preview, projectName, latest, earlier) {
+  function recordLink(label, cls, record) {
+    const fact = String(record.fact.id);
+    const link = el('a', cls, label);
+    link.href = adminWorkspaceHref(routeHash('graph', projectName, {fact}));
+    link.target = '_top';
+    link.onclick = event => {
+      if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      openGraph({project:projectName, fact});
+    };
+    return link;
+  }
+
+  preview.append(recordLink('View decision and evidence', 'text-button evidence-link', latest));
+  if (!earlier.length) return;
+  const history = el('details', 'latest');
+  history.append(el('summary', '', 'Earlier decisions (' + earlier.length + ')'));
+  for (const record of earlier) {
+    history.append(recordLink(record.title, 'project-fact claim', record));
+  }
+  preview.append(history);
+}
+
 
 const $ = id => document.getElementById(id);
 const dateFields = {valid_from: 'Valid from', valid_until: 'Valid until', last_verified: 'Last verified'};
@@ -493,7 +518,7 @@ async function copyBrief(text) {
     input.select();
   }
 }
-function projectContext(highlights, latest) {
+function projectContext(highlights, latest, earlier) {
   if (!highlights.length && !latest) return null;
   const open = button('Open graph', 'text-button', () => openGraph({project}));
   const context = boardPanel('Project context', 'project-context', open);
@@ -510,8 +535,7 @@ function projectContext(highlights, latest) {
       entry.append(el('strong', '', 'Outcome'), document.createTextNode(' ' + clip(outcome.object, 180)));
       decision.append(entry);
     }
-    decision.append(button('View decision and evidence', 'text-button evidence-link',
-      () => openGraph({project, fact: latest.fact.id})));
+    appendAdminDecisionLinks(decision, project, latest, earlier);
     context.append(decision);
   }
   if (highlights.length) {
@@ -545,8 +569,8 @@ function renderBoard() {
 
   if (project) {
     const highlights = usefulProjectFacts(facts, project, graphToday());
-    const latest = graphDecisionLedger(facts, project)[0];
-    const context = projectContext(highlights, latest);
+    const [latest, ...earlier] = graphDecisionLedger(facts, project);
+    const context = projectContext(highlights, latest, earlier);
     const layout = el('div', 'board-layout' + (context ? ' split' : ''));
     const briefButton = button('Copy project brief', 'text-button',
       () => copyBrief(formatProjectBrief(project, scoped, highlights, latest)));

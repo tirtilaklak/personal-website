@@ -100,6 +100,53 @@ test('the iframe bundle contains only UI and never ships the owner relay', async
  assert.match(assets['index.html'], /src="\.\/app.js"/);
 });
 
+test('the project board links the latest and each earlier decision to its own graph record', async () => {
+  const assets = await Promise.all(['board-model.js','graph.js','app.js'].map(name =>
+    readFile(new URL('../public/admin/hpma-ui/' + name, import.meta.url), 'utf8')));
+  const descendants = node => [node, ...node.children.flatMap(descendants)];
+  const create = tag => ({
+    tag, children:[], textContent:'',
+    append(...items) {this.children.push(...items);}, addEventListener() {},
+    querySelector(name) {return descendants(this).find(node=>node.tag===name);}
+  });
+  const elements = new Map(['content','summary','tools'].map(id=>[id,create('div')]));
+  const visited = [];
+  const page = {
+    window:{addEventListener() {}}, URLSearchParams,
+    followGraph:({project,fact})=>visited.push([project,fact]),
+    location:new URL(origin + '/admin#board?project=AI+Fund')
+  };
+  const show = runInNewContext(assets.join('\n') + `
+    (doc, facts) => {
+      globalThis.document=doc;
+      openGraph=followGraph;
+      taskPanel=()=>el('section', 'task-panel');
+      board={tasks:[],unassigned:[],facts,projects:['AI Fund','Other']};
+      renderBoard();
+    }`, page);
+  const doc = {createElement:create,getElementById:id=>elements.get(id)};
+  const decision = (id,subject,object) => ({id,subject,object,relation:'recorded a decision',source:'Test',projects:[subject]});
+  const older = decision('3','AI Fund','First choice');
+  const latest = decision('11','AI Fund','Second choice');
+  show(doc,[older,latest,decision('12','Other','Another project')]);
+  const rows = descendants(elements.get('content'));
+  assert.deepEqual(rows.filter(n=>n.tag==='a').map(n=>n.href), [
+    '/admin#graph?project=AI+Fund&fact=11','/admin#graph?project=AI+Fund&fact=3'
+  ]);
+  const history = rows.find(n=>n.tag==='details');
+  assert.equal(history.querySelector('summary').textContent,'Earlier decisions (1)');
+  assert.deepEqual(descendants(history).filter(n=>n.tag==='a').map(n=>n.textContent),['First choice']);
+  for (const link of rows.filter(n=>n.tag==='a')) {
+    link.onclick({button:0, metaKey:true, preventDefault:()=>assert.fail('keep native modified clicks')});
+    link.onclick({button:0, preventDefault() {}});
+  }
+  assert.deepEqual(visited,[['AI Fund','11'],['AI Fund','3']]);
+  assert.equal(rows.filter(n=>n.textContent==='Second choice').length,1);
+  elements.get('content').children=[];
+  show(doc,[latest]);
+  assert.equal(elements.get('content').querySelector('details'),undefined);
+});
+
 function relayFixture(hash = '') {
   const frameMessages = [];
   const historyUpdates = [];
