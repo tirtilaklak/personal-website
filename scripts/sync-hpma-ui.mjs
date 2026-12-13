@@ -36,6 +36,17 @@ const assets = await Promise.all([...files].map(async file => {
   let content = await read(file);
   if (file === 'app.js') {
     content = change(content, "'use strict';\n", '');
+    if (!content.includes('Earlier decisions')) {
+      // Older HPMA clients discarded every ledger entry after the first.
+      const decisionLinks = await readFile(new URL('./hpma-board-decisions.js', import.meta.url), 'utf8');
+      content = change(content, 'const latest = graphDecisionLedger(facts, project)[0];',
+        'const [latest, ...earlier] = graphDecisionLedger(facts, project);');
+      content = change(content, 'projectContext(highlights, latest);', 'projectContext(highlights, latest, earlier);');
+      content = change(content, 'function projectContext(highlights, latest) {', 'function projectContext(highlights, latest, earlier) {');
+      content = change(content, "decision.append(button('View decision and evidence', 'text-button evidence-link',\n      () => openGraph({project, fact: latest.fact.id})));",
+        'appendAdminDecisionLinks(decision, project, latest, earlier);');
+      content = decisionLinks + '\n' + content;
+    }
     content = change(content, "fetch(path, {cache: 'no-store', credentials: 'same-origin', ...opts})",
       'requestFromAdmin(path, opts)');
     content = change(content, 'loseWorkspaceAccess();', 'loseWorkspaceAccess(err);');
