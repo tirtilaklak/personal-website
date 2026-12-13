@@ -56,7 +56,7 @@ function reflectCloudCheck() {
   $('sync-label').title = 'Private web workspace last checked at ' + time;
 }
 
-function loseWorkspaceAccess() {
+function loseWorkspaceAccess(err) {
   ++newestRequest;
   $('sync-history').disabled = true;
   $('history-dialog')?.remove();
@@ -67,8 +67,9 @@ function loseWorkspaceAccess() {
   retainSave(null);
   if (typeof resetGraph === 'function') resetGraph();
   render();
-  syncStatus('Sign-in required');
-  notify('Sign in with your HPMA owner account and reload.', true);
+  const serviceDenied = err?.code === 'hpma_service_access';
+  syncStatus(serviceDenied ? 'HPMA connection denied' : 'Sign-in required');
+  notify(serviceDenied ? err.message : 'Sign in to your website admin and reload.', true);
 }
 
 function setFormBusy(busy) {
@@ -167,7 +168,7 @@ async function sendSave(pending) {
     if (ownDraft && $('dialog').open) $('dialog').close();
     notify('Saved to the cloud.');
   } catch (err) {
-    if ([401,403].includes(err.status)) { loseWorkspaceAccess(); return; }
+    if ([401,403].includes(err.status)) { loseWorkspaceAccess(err); return; }
     if (!err.status || err.status >= 500 || [408,425,429].includes(err.status)) {
       syncStatus('Save unconfirmed');
       if (ownDraft) {

@@ -234,7 +234,7 @@ async function refresh({quiet = false} = {}) {
       lastRefreshFailed = true;
       syncStatus('Couldn’t refresh');
       if (err.status === 401 || err.status === 403) {
-        loseWorkspaceAccess();
+        loseWorkspaceAccess(err);
       } else {
         notify((board ? 'Showing the last board you opened. ' : '') + err.message + ' Use Refresh to try again.', true);
       }
