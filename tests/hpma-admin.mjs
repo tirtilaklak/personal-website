@@ -384,3 +384,49 @@ test('the embedded save code cannot read or rewrite a pending edit after its aut
   const result = runInNewContext(source + '\nretainSave({body:"late draft"}); loadSubmittedSave(); pendingSave;', child);
   assert.equal(result, null);
 });
+
+test('the frame cancels a timed-out request without consuming a late answer', async () => {
+  const source = (await readFile(new URL('../public/admin/hpma-ui/app.js', import.meta.url),'utf8'))
+    .split('listenForAdminRoute();')[0];
+  let sent = 0, closed = 0, reply;
+  class Channel {
+    constructor() {
+      this.port1 = {close(){closed++;}};
+      this.port2 = {receive:this.port1};
+    }
+  }
+  const location = new URL(origin + '/admin/hpma-ui/index.html');
+  const parent = {location,postMessage(message, destination, [transport]) {
+    assert.equal(destination, origin);
+    assert.equal(message.operation, 'edit');
+    assert.equal(message.body, '{"revision":"8"}');
+    sent++;
+    reply = transport.receive;
+  }};
+  const relay = runInNewContext(source+'\nrequestFromAdmin;', {
+    location, window:{parent},MessageChannel:Channel,Response,setTimeout,clearTimeout
+  });
+  const controller = new AbortController();
+  const relayEdit = () => relay('/api/edit',{body:'{"revision":"8"}',signal:controller.signal});
+  const request = relayEdit();
+  assert.equal(sent,1);
+  controller.abort();
+  await assert.rejects(request, {name:'AbortError'});
+  assert.equal(reply.onmessage,null);
+  assert.equal(closed,1);
+  await assert.rejects(relayEdit(), {name:'AbortError'});
+  assert.equal(sent,1);
+});
+
+test('the embedded graph has the full model and distinguishes Drive updates from local saves', async () => {
+  const read = file => readFile(new URL('../public/admin/hpma-ui/'+file,import.meta.url),'utf8');
+  const graph = await read('graph.js');
+  assert.equal((graph.match(/function graphModel\(/g)||[]).length,1);
+  const code = [graph,await read('board-model.js'),await read('save-state.js')].join('\n');
+  const describe = runInNewContext(code+'\n(event => [saveTitles[event.type], activityDetails({facts:[],tasks:[]},event).summary]);', {
+    location:new URL(origin+'/admin/hpma-ui/index.html'),count:(n,kind)=>n+' '+kind
+  });
+  for (const [type,title] of [['cloudSync','Drive changes received'],['macSync','Mac changes received']]) {
+    assert.deepEqual(Array.from(describe({type,changes:{facts:1}})),[title,'1 fact']);
+  }
+});

@@ -2,11 +2,15 @@
 
 // Keep the single submitted edit in this tab until its receipt arrives. Never cache the board.
 let pendingSave, pendingLoaded = false, checkedAt;
+// A fresh signed-in read may replay a dropped submission once. This lease stays
+// in memory so a reload or a new sign-in cannot silently submit an old draft.
+let retryAfterRead;
 const saveStorageKey = 'hpma.submitted.v1:' + location.pathname;
 const saveTypes = ['addTask','editTask','approveTask','addProject','addFact','editFact','recordDecision','recordOutcome'];
 
 function retainSave(pending) {
   if (hpmaFrameRevoked) { pendingSave = null; paintPendingSave(); return; }
+  retryAfterRead = undefined;
   pendingSave = pending || null;
   try {
     if (pending) sessionStorage.setItem(saveStorageKey, JSON.stringify(pending));
@@ -52,7 +56,8 @@ function reflectCloudCheck() {
   if (!board || !checkedAt || lastRefreshFailed) return;
   $('sync-history').disabled = false;
   const time = new Intl.DateTimeFormat(undefined, {hour:'numeric',minute:'2-digit'}).format(checkedAt);
-  syncStatus(pendingSave ? 'Save unconfirmed' : 'Cloud connected', !pendingSave);
+  syncStatus(needsRepaint ? repaintStatus : pendingSave ? 'Save unconfirmed' : 'Cloud connected',
+    !needsRepaint && !pendingSave);
   $('sync-label').title = 'Private web workspace last checked at ' + time;
 }
 
@@ -62,6 +67,7 @@ function loseWorkspaceAccess(err) {
   $('history-dialog')?.remove();
   board = undefined;
   edit = undefined;
+  needsRepaint = false;
   if ($('dialog').open) $('dialog').close();
   $('fields').replaceChildren(); $('form-alert').replaceChildren();
   retainSave(null);
@@ -133,8 +139,15 @@ async function unchangedTarget(pending, current) {
   return action.type === 'recordOutcome' ? {...action,decisionId:id} : {...action,id};
 }
 
-async function sendSave(pending) {
+async function confirmAfterRead() {
+  if (!board || saving || !retryAfterRead || retryAfterRead !== pendingSave) return;
+  if (edit && edit.pendingId !== pendingSave.id) return;
+  await sendSave(pendingSave, {confirmOnly:true});
+}
+
+async function sendSave(pending, {confirmOnly = false} = {}) {
   if (!pending || saving || !board) return;
+  retryAfterRead = undefined;
   const ownDraft = !!edit && edit.pendingId === pending.id;
   const needsRestore = !edit || edit.type === 'recoverSave';
   saving = true;
@@ -148,7 +161,9 @@ async function sendSave(pending) {
     let result;
     try { result = await post(); }
     catch (err) {
-      if (err.code !== 'stale_revision') throw err;
+      // An automatic confirmation only sends the original operation. A user
+      // can resolve a stale revision explicitly without losing the form.
+      if (confirmOnly || err.code !== 'stale_revision') throw err;
       const latest = await refresh({quiet:true});
       const action = latest && await unchangedTarget(pending,latest);
       if (!action) throw err;
@@ -164,15 +179,25 @@ async function sendSave(pending) {
     board = model;
     retainSave(null);
     lastRefreshFailed = false;
-    render(); savedInCloud();
+    const painted = repaintWorkspace({confirmedSave:true});
+    savedInCloud();
     if (ownDraft && $('dialog').open) $('dialog').close();
-    notify('Saved to the cloud.');
+    if (painted) notify('Saved to the cloud.');
   } catch (err) {
     if ([401,403].includes(err.status)) { loseWorkspaceAccess(err); return; }
+    if (confirmOnly && [409,412].includes(err.status)) {
+      syncStatus('Save unconfirmed');
+      const message = 'The board changed. Confirm your save to check for a conflict.';
+      if (ownDraft) formError(message);
+      else notify(message, true);
+      return;
+    }
     if (!err.status || err.status >= 500 || [408,425,429].includes(err.status)) {
+      if (!confirmOnly && err.status !== 429 && pendingSave === pending) retryAfterRead = pending;
       syncStatus('Save unconfirmed');
       if (ownDraft) {
-        formError('The server has not confirmed this edit. You can safely retry the same save.');
+        formError(retryAfterRead ? 'Save unconfirmed. HPMA will retry once when it reconnects.' :
+          'The server has not confirmed this edit. You can safely retry the same save.');
         $('submit').textContent = 'Confirm save';
       } else notify('The server has not confirmed your edit yet.', true);
       return;
@@ -198,7 +223,7 @@ async function sendSave(pending) {
 const saveTitles = {
   addProject:'Project added', addTask:'Task queued', editTask:'Task edited', approveTask:'Task approved',
   addFact:'Fact added', editFact:'Fact edited', recordDecision:'Decision recorded', recordOutcome:'Outcome recorded',
-  macSync:'Mac changes received'
+  cloudSync:'Drive changes received', macSync:'Mac changes received'
 };
 
 function activityRecord(model, kind, id, type) {
@@ -214,12 +239,12 @@ function activityRecord(model, kind, id, type) {
 }
 
 function activityDetails(model, event) {
-  const changes = event.type === 'macSync' ? event.changes : null;
+  const changes = ['macSync','cloudSync'].includes(event.type) ? event.changes : null;
   const summary = [changes?.facts, changes?.tasks].map((amount, index) =>
     Number.isSafeInteger(amount) && amount > 0 ? count(amount, index === 0 ? 'fact' : 'task') : ''
   ).filter(Boolean).join(' and ');
   const kind = ['addTask','editTask','approveTask'].includes(event.type) ? 'work' : 'graph';
-  const items = event.type === 'macSync' ?
+  const items = ['macSync','cloudSync'].includes(event.type) ?
     (Array.isArray(changes?.items) ? changes.items : []) : [{kind,id:event.id}];
   const records = new Map();
   for (const item of items) {

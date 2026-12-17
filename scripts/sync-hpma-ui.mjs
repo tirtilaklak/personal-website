@@ -34,6 +34,13 @@ if (!files.has('app.js') || !files.has('style.css')) throw Error('Missing worksp
 
 const assets = await Promise.all([...files].map(async file => {
   let content = await read(file);
+  if (file === 'graph.js' && !content.includes('function graphModel(')) {
+    const parts = (await read('graph-model.mjs')).split('\nexport {');
+    if (parts.length !== 2 || !parts[0].includes('function graphModel(')) {
+      throw Error('Check the graph model before copying the UI.');
+    }
+    content = parts[0] + '\n' + content;
+  }
   if (file === 'app.js') {
     content = change(content, "'use strict';\n", '');
     if (!content.includes('Earlier decisions')) {

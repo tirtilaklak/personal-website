@@ -83,6 +83,8 @@ function listenForAdminRoute() {
 }
 
 function requestFromAdmin(path, opts = {}) {
+  const {signal} = opts;
+  if (signal?.aborted) return Promise.reject(signal.reason);
   const receipt = /^\/api\/board\?history=([0-9a-f]{16})$/.exec(path);
   const parent = workspaceParent();
   if (!parent || (!receipt && !['/api/board', '/api/edit'].includes(path))) {
@@ -93,12 +95,20 @@ function requestFromAdmin(path, opts = {}) {
     const channel = new MessageChannel();
     const close = () => {
       clearTimeout(timeout);
+      signal?.removeEventListener('abort', abort);
+      channel.port1.onmessage = null;
       channel.port1.close();
+    };
+    const abort = () => {
+      // The owner relay may have committed this edit. A retry keeps the original operation ID.
+      close();
+      reject(signal.reason);
     };
     const timeout = setTimeout(() => {
       close();
       reject(Error('The admin session did not respond. Refresh before saving again.'));
     }, 35_000);
+    signal?.addEventListener('abort', abort, {once: true});
     channel.port1.onmessage = event => {
       close();
       const {status, data} = event.data || {};
@@ -122,35 +132,12 @@ function requestFromAdmin(path, opts = {}) {
 
 
 listenForAdminRoute();
-// The portfolio hosts the graph under /admin, including links opened in a new tab.
-function appendAdminDecisionLinks(preview, projectName, latest, earlier) {
-  function recordLink(label, cls, record) {
-    const fact = String(record.fact.id);
-    const link = el('a', cls, label);
-    link.href = adminWorkspaceHref(routeHash('graph', projectName, {fact}));
-    link.target = '_top';
-    link.onclick = event => {
-      if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-      event.preventDefault();
-      openGraph({project:projectName, fact});
-    };
-    return link;
-  }
-
-  preview.append(recordLink('View decision and evidence', 'text-button evidence-link', latest));
-  if (!earlier.length) return;
-  const history = el('details', 'latest');
-  history.append(el('summary', '', 'Earlier decisions (' + earlier.length + ')'));
-  for (const record of earlier) {
-    history.append(recordLink(record.title, 'project-fact claim', record));
-  }
-  preview.append(history);
-}
-
 
 const $ = id => document.getElementById(id);
 const dateFields = {valid_from: 'Valid from', valid_until: 'Valid until', last_verified: 'Last verified'};
 let board, edit, newestRequest = 0, saving = false, lastRefreshFailed = false;
+let needsRepaint = false;
+const repaintStatus = 'View couldn’t update';
 let {view, project} = readRoute(location.hash);
 let taskMode = 'board';
 let routedTaskId;
@@ -235,10 +222,40 @@ function notify(message, error = false) {
   $('notice').textContent = message;
   $('notice').hidden = !message;
   $('notice').classList.toggle('error', error);
+  delete $('notice').dataset.repaint;
 }
 function syncStatus(label, ok = false) {
+  if (ok && typeof navigator !== 'undefined' && navigator.onLine === false) {
+    label = 'Offline';
+    ok = false;
+  }
   $('sync-label').textContent = label;
   $('sync-label').classList.toggle('online', ok);
+}
+function repaintWorkspace({confirmedSave = false} = {}) {
+  try {
+    render();
+  } catch (error) {
+    needsRepaint = true;
+    console.error('The workspace view could not be updated.', error);
+    syncStatus(repaintStatus);
+    notify(confirmedSave ? 'Saved to the cloud. The view couldn’t update.' : 'The workspace view couldn’t update.', true);
+    const banner = $('notice');
+    banner.dataset.repaint = 'true';
+    banner.append(document.createTextNode(' '), button('Refresh view', 'text-button', () =>
+      !saving && refresh().catch(() => {})));
+    requestAnimationFrame(() => {
+      if (banner.dataset.repaint) banner.scrollIntoView({block:'center'});
+    });
+    return false;
+  }
+  if (needsRepaint) {
+    needsRepaint = false;
+    if ($('notice').dataset.repaint) notify('');
+    if (lastRefreshFailed) syncStatus('Couldn’t refresh');
+    else reflectCloudCheck();
+  }
+  return true;
 }
 async function refresh({quiet = false} = {}) {
   const request = ++newestRequest;
@@ -251,9 +268,10 @@ async function refresh({quiet = false} = {}) {
     if (lastRefreshFailed) notify('');
     lastRefreshFailed = false;
     loadSubmittedSave();
-    if (changed) render();
+    if (changed || needsRepaint) repaintWorkspace();
     savedInCloud();
-    return model;
+    await confirmAfterRead();
+    return board;
   } catch (err) {
     if (request === newestRequest) {
       lastRefreshFailed = true;
@@ -269,7 +287,7 @@ async function refresh({quiet = false} = {}) {
     $('content').setAttribute('aria-busy', 'false');
   }
 }
-function setView(next, {project: scope = project, fromHistory = false, fact, node, task} = {}) {
+function setView(next, {project: scope = project, fromHistory = false, fact, node, task, search = ''} = {}) {
   if (!Object.hasOwn(views, next)) return;
   if (scope && board && !board.projects.includes(scope)) scope = '';
   if (scope !== project || (view === 'graph' && next !== 'graph')) {
@@ -279,15 +297,14 @@ function setView(next, {project: scope = project, fromHistory = false, fact, nod
   view = next;
   project = scope;
   if (changed || (fromHistory && next === 'graph')) {
-    query = '';
     stateFilter = '';
-    $('search').value = '';
+    query = $('search').value = search;
   }
   const detail = !changed && fact === undefined && node === undefined && task === undefined ?
     readRoute(location.hash) : {fact, node, task};
   const route = routeHash(view, project, detail);
   if (!fromHistory && location.hash !== route) pushFrameRoute(null, '', route);
-  render();
+  repaintWorkspace();
   if (changed) {
     if (!fromHistory) window.scrollTo(0, 0);
     $('heading').focus({preventScroll: true});
@@ -297,16 +314,28 @@ function setProject(name) {
   setView(view, {project: name});
 }
 function scopedFacts() { return board.facts.filter(f => !project || f.projects.includes(project)); }
+function projectMark(name) {
+  const words = name.replace(/([a-z])([A-Z])/gu, '$1 $2').trim().split(/\s+/u);
+  const initials = words.slice(0, 2).map(word => Array.from(word)[0]).join('').toUpperCase();
+  const mark = el('span', 'project-mark', initials);
+  mark.setAttribute('aria-hidden', 'true');
+  // Stable across refreshes and additions, independent of the project's list position.
+  let tone = 0;
+  for (const letter of name) tone = (tone * 31 + letter.codePointAt(0)) >>> 0;
+  mark.dataset.tone = String(tone % 7);
+  return mark;
+}
 function projectMenu() {
   const nav = $('projects');
   nav.replaceChildren();
   $('side-projects').hidden = !board.projects.length;
-  $('mobile-filter').hidden = !board.projects.length;
+  $('mobile-filter').hidden = !board.projects.length || (view === 'board' && !project);
   $('mobile-project').replaceChildren(option('All projects', ''),
     ...board.projects.map(name => option(name, name)));
   $('mobile-project').value = project;
   for (const name of board.projects) {
     const link = routeLink(name, 'project-link', view, name);
+    link.prepend(projectMark(name));
     link.dataset.focusKey = 'project:' + name;
     if (name === project) link.setAttribute('aria-current', 'page');
     nav.append(link);
@@ -321,6 +350,7 @@ function render() {
     replaceFrameRoute(null, '', routeHash(view, project, readRoute(location.hash)));
   }
   $('primary').hidden = !available;
+  $('quick-fact').hidden = !available || view !== 'board';
   $('secondary').hidden = !available || view !== 'board' || !board.projects.length;
   $('toolbar').hidden = !available;
   $('side-projects').hidden = true;
@@ -329,14 +359,16 @@ function render() {
   $('summary').textContent = '';
   document.body.classList.toggle('has-board', available);
   for (const v of Object.keys(views)) $('nav-' + v).setAttribute('aria-pressed', String(view === v));
-  $('heading').textContent = view === 'board' && project ? project : views[view];
+  $('heading').textContent = available && view === 'board' && project ? project : views[view];
   $('breadcrumb').replaceChildren();
-  if (project) {
+  if (available && project) {
     $('breadcrumb').append(routeLink(views[view], 'crumb-link', view, ''),
       el('span', 'crumb-divider', '/'), el('span', 'crumb-current', project));
   } else $('breadcrumb').append(el('span', 'crumb-current', 'Workspace'));
   document.title = 'HPMA · ' + $('heading').textContent;
   if (!board) {
+    query = stateFilter = $('search').value = '';
+    $('tools').replaceChildren();
     $('content').replaceChildren(); $('projects').replaceChildren(); $('mobile-project').replaceChildren();
     return;
   }
@@ -345,10 +377,11 @@ function render() {
     board.projects.length ? ['New task', () => openTask()] : ['New project', openProject];
   $('primary').textContent = primary[0];
   $('primary').onclick = primary[1];
+  $('quick-fact').onclick = () => openFact();
   $('secondary').textContent = project ? 'Record decision' : 'New project';
   $('secondary').onclick = project ? () => openDecision(project) : openProject;
   const searchLabel = view === 'graph' ? 'Search names, facts and sources' :
-    project ? 'Search project tasks' : 'Search projects and tasks';
+    project ? 'Search tasks and facts' : 'Find projects, tasks and facts';
   $('search').placeholder = searchLabel;
   $('search').setAttribute('aria-label', searchLabel);
   $('tools').replaceChildren();
@@ -380,10 +413,9 @@ function taskBadge(state) {
   return el('span', 'task-badge ' + (taskOrder.includes(state) ? state : ''), statuses[state] || startCase(state));
 }
 function taskRow(task, showProject, showStatus = true) {
-  const row = button('', 'task-row', () => {
-    if (privateGraphId.test(String(task.id))) openTaskById(task.id, {project});
-    else openTask(task);
-  });
+  const row = privateGraphId.test(String(task.id)) ?
+    boardDetailLink('', 'task-row', project, {task: String(task.id)}) :
+    button('', 'task-row', () => openTask(task));
   row.dataset.focusKey = 'task:' + task.project + ':' + task.id;
   const copy = el('span', 'task-copy');
   copy.append(el('span', 'task-title', clip(task.brief, 200)));
@@ -435,7 +467,7 @@ function taskPanel(tasks, title) {
   select.value = filter;
   select.onchange = () => {
     stateFilter = select.value;
-    render();
+    repaintWorkspace();
     $('task-filter')?.focus({preventScroll: true});
   };
   const controls = el('div', 'task-controls');
@@ -446,7 +478,7 @@ function taskPanel(tasks, title) {
     for (const [value, label] of [['board', 'Board'], ['list', 'List']]) {
       const toggle = button(label, '', () => {
         taskMode = value;
-        render();
+        repaintWorkspace();
       });
       toggle.dataset.focusKey = 'mode:' + value;
       toggle.setAttribute('aria-pressed', String(taskMode === value));
@@ -483,24 +515,53 @@ function taskPanel(tasks, title) {
   if (lanes) panel.append(lanes);
   return panel;
 }
-function projectDirectory(tasks) {
-  const directory = boardPanel('Project directory', 'project-directory');
-  const byProject = new Map(board.projects.map(name => [name, []]));
-  for (const task of tasks) byProject.get(task.project)?.push(task);
-  const names = board.projects.filter(name => !query || has(name, query) ||
-    byProject.get(name).some(task => taskSearch(task, query)));
+function briefControl(group, compact = false) {
+  const {name, tasks, highlights, decisions} = group;
+  const copy = button(compact ? 'Copy brief' : 'Copy project brief', 'text-button copy-brief',
+    () => copyBrief(formatProjectBrief(name, tasks, highlights, decisions[0])));
+  copy.title = 'Copy open tasks, the latest decision and outcome, and saved facts for ' + name;
+  if (compact) {
+    copy.setAttribute('aria-label', 'Copy brief for ' + name);
+    copy.dataset.focusKey = 'brief:' + name;
+  }
+  return copy;
+}
+function projectDirectory(groups) {
   const list = el('div', 'directory-list');
-  for (const name of names) {
-    const ownTasks = byProject.get(name);
-    const open = ownTasks.filter(task => task.state !== 'done');
+  for (const group of groups) {
+    const {name, open, facts} = group;
+    const card = el('article', 'project-card');
     const row = routeLink('', 'project-row', 'board', name);
     row.dataset.focusKey = 'directory:' + name;
-    row.append(el('span', 'project-name', name),
-      el('span', 'project-count', open.length ? open.length + ' open' : 'No open tasks'), arrow());
-    list.append(row);
+    const title = el('h2', 'project-name');
+    title.append(projectMark(name), el('span', '', name));
+    row.append(title);
+    const preview = projectPreview(group);
+    if (preview) {
+      const caption = el('span', 'preview-label');
+      if (open.length) {
+        caption.append(taskBadge(open[0].state));
+        if (open.length > 1) caption.append(el('span', 'card-meta', open.length + ' open'));
+      } else caption.textContent = preview.label;
+      row.append(caption, el('span', 'preview-text', clip(preview.text, 180)));
+    } else row.append(note(facts.length ? 'No current notes or decisions.' : 'No facts saved yet.'));
+    const actions = el('div', 'project-actions');
+    const graph = routeLink(count(facts.length, 'fact'), 'text-button fact-count', 'graph', name);
+    graph.title = 'Open the context graph for ' + name;
+    graph.setAttribute('aria-label', graph.title + ' · ' + graph.textContent);
+    graph.dataset.focusKey = 'map:' + name;
+    graph.prepend($('nav-graph').querySelector('svg').cloneNode(true));
+    actions.append(graph);
+    if (preview) actions.append(briefControl(group, true));
+    else {
+      const add = button('Add fact', 'text-button', () => openFact(undefined, name));
+      add.setAttribute('aria-label', 'Add fact to ' + name);
+      actions.append(add);
+    }
+    card.append(row, actions);
+    list.append(card);
   }
-  directory.append(names.length ? list : empty(query ? 'No projects match this search.' : 'Add a project to group its tasks and saved facts.'));
-  return directory;
+  return list;
 }
 async function copyBrief(text) {
   try {
@@ -518,10 +579,42 @@ async function copyBrief(text) {
     input.select();
   }
 }
-function projectContext(highlights, latest, earlier) {
+function boardDetailLink(label, cls, name, {fact, task}) {
+  const link = el('a', cls, label);
+  const hash = routeHash(task ? 'board' : 'graph', name, {fact, task});
+  link.href = typeof adminWorkspaceHref === 'function' ? adminWorkspaceHref(hash) : hash;
+  link.target = '_top';
+  link.onclick = event => {
+    if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    if (task) openTaskById(task, {project: name});
+    else openGraph({project: name, fact});
+  };
+  return link;
+}
+function boardFactRow(fact, model) {
+  const name = project || (fact.projects.length === 1 ? fact.projects[0] : '');
+  const row = boardDetailLink('', 'project-fact', name, {fact: graphId(fact)});
+  row.dataset.focusKey = 'fact:' + fact.id;
+  const copy = el('span', 'task-copy');
+  copy.append(el('span', 'claim', clip(model ? graphFactTitle(fact, model) : graphClaim(fact), 190)));
+  const meta = [];
+  if (model) {
+    const status = graphStatus(fact, model.today);
+    if (['expired','scheduled'].includes(status)) meta.push(graphDateStates[status]);
+    if (model.decisionsById.has(graphId(fact))) meta.push('Decision');
+    if (model.outcomesById.has(graphId(fact))) meta.push('Outcome');
+    if (!project && fact.projects.length) meta.push(fact.projects.join(', '));
+  }
+  if (fact.source) meta.push(clip(fact.source, 90));
+  if (meta.length) copy.append(el('span', 'card-meta', meta.join(' · ')));
+  row.append(copy);
+  return row;
+}
+function projectContext({highlights, decisions}) {
+  const [latest, ...older] = decisions;
   if (!highlights.length && !latest) return null;
-  const open = button('Open graph', 'text-button', () => openGraph({project}));
-  const context = boardPanel('Project context', 'project-context', open);
+  const context = boardPanel('Project context', 'project-context');
   context.id = 'project-context';
   context.querySelector('h2').tabIndex = -1;
   if (latest) {
@@ -535,64 +628,100 @@ function projectContext(highlights, latest, earlier) {
       entry.append(el('strong', '', 'Outcome'), document.createTextNode(' ' + clip(outcome.object, 180)));
       decision.append(entry);
     }
-    appendAdminDecisionLinks(decision, project, latest, earlier);
+    const links = el('div', 'decision-actions');
+    links.append(boardDetailLink(latest.refs.length ? 'View evidence' : 'View decision',
+      'text-button evidence-link', project, {fact: graphId(latest.fact)}));
+    if (!latest.outcomes.length) {
+      links.append(button('Record outcome', 'text-button', () => openOutcome(latest.fact)));
+    }
+    decision.append(links);
     context.append(decision);
+    if (older.length) {
+      const history = el('details', 'project-notes');
+      history.append(el('summary', 'minor-heading', 'Earlier decisions (' + older.length + ')'));
+      for (const entry of older) {
+        history.append(boardDetailLink(entry.title, 'project-fact claim', project, {fact: graphId(entry.fact)}));
+      }
+      context.append(history);
+    }
   }
   if (highlights.length) {
     const notes = el('div', 'project-notes');
     notes.append(el('h3', 'minor-heading', 'Saved facts'));
-    for (const fact of highlights) {
-      const row = button('', 'project-fact', () => openGraph({project, fact: fact.id}));
-      const copy = el('span', 'task-copy');
-      copy.append(el('span', 'claim', clip([fact.subject, fact.relation, fact.object].join(' '), 175)));
-      if (fact.source) copy.append(el('span', 'card-meta', clip(fact.source, 90)));
-      row.append(copy, arrow());
-      notes.append(row);
-    }
+    for (const fact of highlights) notes.append(boardFactRow(fact));
     context.append(notes);
   }
   return context;
 }
+function renderBoardSearch(groups, tasks, today) {
+  const content = $('content');
+  const projects = project ? [] : groups.filter(group => has(group.name, query));
+  const work = tasks.filter(task => taskSearch(task, query));
+  const model = graphModel(board, {scope: project, query, today});
+  if (projects.length) content.append(projectDirectory(projects));
+  if (work.length) content.append(taskPanel(work, 'Matching tasks'));
+  if (model.matches.length) {
+    const more = button('See in graph', 'text-button', () => setView('graph', {search: query}));
+    const panel = boardPanel(count(model.matches.length, 'matching fact'), 'matching-facts', more);
+    for (const fact of [...model.matches].sort(model.newest).slice(0, 6)) panel.append(boardFactRow(fact, model));
+    content.append(panel);
+  }
+  if (!projects.length && !work.length && !model.matches.length) {
+    const reset = button('Clear search', 'text-button', () => {
+      query = $('search').value = '';
+      repaintWorkspace();
+      $('search').focus();
+    });
+    const panel = boardPanel('No matches', '', reset);
+    content.append(panel);
+  }
+}
 function renderBoard() {
   const all = [...board.tasks, ...board.unassigned.map(task => ({...task, project: '', localOnly: true}))];
-  const scoped = visibleTasks(all, {scope: project, filter: 'all'});
-  const open = visibleTasks(scoped);
+  const tasks = visibleTasks(all, {scope: project, filter: 'all'});
+  const open = visibleTasks(tasks);
   const review = open.filter(task => task.state === 'review');
   const blocked = open.filter(task => task.state === 'blocked');
   const facts = scopedFacts();
+  const today = graphToday();
+  const groups = projectSummaries(project ? [project] : board.projects, tasks, facts, graphDecisionLedger(facts, project), today);
   $('summary').textContent = [
     project ? '' : count(board.projects.length, 'project'),
-    count(open.length, 'open task'),
+    count(facts.length, 'fact'),
+    open.length ? count(open.length, 'open task') : '',
     review.length ? review.length + ' in review' : '',
     blocked.length ? blocked.length + ' blocked' : ''
   ].filter(Boolean).join(' · ');
 
+  const content = $('content');
   if (project) {
-    const highlights = usefulProjectFacts(facts, project, graphToday());
-    const [latest, ...earlier] = graphDecisionLedger(facts, project);
-    const context = projectContext(highlights, latest, earlier);
-    const layout = el('div', 'board-layout' + (context ? ' split' : ''));
-    const briefButton = button('Copy project brief', 'text-button',
-      () => copyBrief(formatProjectBrief(project, scoped, highlights, latest)));
-    briefButton.title = 'Copies open tasks, the latest decision and outcome, and facts linked to this project.';
-    $('tools').append(briefButton);
-    layout.append(taskPanel(scoped, 'Tasks'));
+    $('tools').append(briefControl(groups[0]), button('Open graph', 'text-button', () => openGraph({project})));
+  }
+  if (query) return renderBoardSearch(groups, tasks, today);
+  if (project) {
+    const context = projectContext(groups[0]);
+    const split = context && tasks.length;
+    const layout = el('div', 'board-layout' + (split ? ' split' : ''));
+    if (tasks.length) layout.append(taskPanel(tasks, 'Tasks'));
     if (context) {
-      $('tools').append(button('Project context', 'text-button jump-context', () => {
+      if (split) $('tools').append(button('Project context', 'text-button jump-context', () => {
         context.scrollIntoView({block: 'start'});
         context.querySelector('h2').focus({preventScroll: true});
       }));
       layout.append(context);
+    } else if (!tasks.length) {
+      layout.append(empty(facts.length ? 'No current notes or decisions. Open the graph to see all facts.' :
+        'Add a fact, decision or task to this project.'));
     }
-    $('content').append(layout);
+    content.append(layout);
     return;
   }
-
-  $('content').append(projectDirectory(all));
-  if (all.length || query) {
-    const tasks = taskPanel(all, 'Tasks across projects');
-    tasks.id = 'workspace-tasks';
-    $('content').append(tasks);
+  if (groups.length) content.append(projectDirectory(groups));
+  else content.append(empty('Add a project to group its tasks and saved facts.'));
+  if (all.length) {
+    const panel = taskPanel(all, 'Tasks across projects');
+    panel.id = 'workspace-tasks';
+    content.append(panel);
   }
 }
 
@@ -959,6 +1088,7 @@ function graphEdgeButton(edge, node) {
 }
 function graphInspectNode(node, model, panel, state) {
   panel.append(graphNodeTitle(node));
+  if (node.project) panel.append(routeLink('Open project board', 'atlas-control', 'board', node.project));
   if (node.project && node.project !== project) {
     const scope = button('Show project only', 'atlas-control atlas-project-focus', () => openGraph({project: node.project, node: node.name}));
     panel.append(scope);
@@ -1049,9 +1179,10 @@ function graphInspector(model, focused, state) {
   } else if (focused?.fact) graphInspectFact(focused.fact, model, panel);
   else if (focused) graphInspectNode(focused, model, panel, state);
   else {
-    const names = graphOverviewNodes(model, {limit: 5, scopedProject: project, query});
+    const names = graphOverviewNodes(model, {limit: 10, scopedProject: project, query})
+      .filter(node => node.kind !== 'project').slice(0, 4);
     if (names.length) {
-      const list = graphSection('Names', ...names.map(node => {
+      const list = graphSection('Suggested records', ...names.map(node => {
         const item = button('', 'atlas-record-button', () => graphFocus(node.key));
         const symbol = el('span', 'atlas-small-symbol');
         symbol.dataset.kind = node.kind;
@@ -1093,7 +1224,7 @@ function graphLedger(model, state) {
   }
   header.append(tabs);
   list.append(header);
-  const records = state.tab === 'decisions' ? decisions.map(d => d.fact) : model.matches;
+  const records = state.tab === 'decisions' ? decisions.map(d => d.fact) : [...model.matches].sort(model.newest);
   for (const fact of records.slice(0, state.limit)) {
     const decision = model.decisionsById.get(graphId(fact));
     const outcome = model.outcomesById.has(graphId(fact));
@@ -1177,8 +1308,14 @@ function renderGraph() {
       $('atlas-inspector').focus({preventScroll: true});
       $('atlas-inspector').scrollIntoView({block: 'start'});
     },
+    inspectFact: fact => {
+      const id = graphId(fact);
+      const decision = focused?.fact && model.decisionsById.get(graphId(focused.fact));
+      const linked = decision && (model.outcomesById.get(id) === decision || decision.refs.some(ref => ref.id === id));
+      graphInspect('fact', id, {backTo: linked ? graphId(decision.fact) : undefined});
+    },
     inspectEdge: edge => graphInspect('edge', edge.key)
-  }, {scope: project, query, camera: state.camera});
+  }, {scope: project, query, camera: state.camera, factId: state.inspector?.kind === 'fact' ? state.inspector.key : ''});
   atlas.append(map.surface, graphInspector(model, focused, state));
   content.append(atlas, graphLedger(model, state));
   graphUnmount = map.unmount;
@@ -1219,24 +1356,26 @@ function showForm() {
   }
   if (!$('dialog').open) $('dialog').showModal();
 }
-function openFact(f) {
+function openFact(f, scope = project) {
   if (f && (f.relation === 'recorded a decision' || f.relation.startsWith('recorded an outcome for decision #'))) {
     openRecordedFact(f); return;
   }
   formStart(f ? 'Edit fact' : 'Add fact', f ? 'editFact' : 'addFact', f);
   const fields = $('fields');
-  const subject = field(fields,'Who or what?','subject',f?.subject,{required:true});
-  subject.placeholder = 'A person, project, or organization';
-  const relation = field(fields,'Relationship','relation',f?.relation,{required:true});
+  const pair = el('div','fact-pair');
+  fields.append(pair);
+  const subject = field(pair,'Who or what?','subject',f?.subject,{required:true});
+  subject.placeholder = 'Person, project or team';
+  const relation = field(pair,'Relationship','relation',f?.relation,{required:true});
   relation.placeholder = 'For example, works on';
   const object = field(fields,'Connected name or detail','object',f?.object,{type:'textarea',required:true});
-  object.placeholder = 'What does the relationship connect to?';
+  object.placeholder = 'Name or detail';
   const source = field(fields,'Source','source',f?.source,{required:!f});
-  source.placeholder = 'A document, link, or conversation';
+  source.placeholder = 'Document, link or chat';
   if (!f) addPersonalSource(fields, source);
   const group = el('fieldset','project-checks');
   group.append(el('legend','','Linked projects'));
-  const selected = f ? f.projects : (project ? [project] : []);
+  const selected = f ? f.projects : (scope ? [scope] : []);
   for (const name of board.projects) {
     const label = el('label');
     const input = el('input'); input.type = 'checkbox'; input.name='projects'; input.value = name;
@@ -1421,13 +1560,21 @@ function startWorkspace() {
     setView(route.view, {project: route.project, fromHistory: true});
   });
   $('mobile-project').onchange = e => setProject(e.target.value);
+  document.addEventListener('keydown', event => {
+    if (event.key !== '/' || event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey ||
+        event.altKey || !board || document.querySelector('dialog[open]') ||
+        event.target.isContentEditable || event.target.closest?.('input, textarea, select')) return;
+    event.preventDefault();
+    $('search').focus();
+    $('search').select();
+  });
   $('search').oninput = e => {
     query = e.target.value.trim();
     if (view === 'graph') {
       const route = routeHash(view, project);
       if (location.hash !== route) replaceFrameRoute(null, '', route);
     }
-    render();
+    repaintWorkspace();
   };
   $('editor').onsubmit = submit;
   $('close').onclick = $('cancel').onclick = () => { if (!saving) $('dialog').close(); };
@@ -1449,7 +1596,7 @@ function startWorkspace() {
   window.addEventListener('online', () => { if (!saving) refresh().catch(() => {}); });
   window.addEventListener('offline', () => syncStatus('Offline'));
   window.setInterval(() => { if (!document.hidden && navigator.onLine && !saving) refresh({quiet:true}).catch(() => {}); }, 30000);
-  render();
+  repaintWorkspace();
   refresh().catch(() => {});
 }
 if (typeof document !== 'undefined') startWorkspace();

@@ -83,6 +83,8 @@ function listenForAdminRoute() {
 }
 
 function requestFromAdmin(path, opts = {}) {
+  const {signal} = opts;
+  if (signal?.aborted) return Promise.reject(signal.reason);
   const receipt = /^\/api\/board\?history=([0-9a-f]{16})$/.exec(path);
   const parent = workspaceParent();
   if (!parent || (!receipt && !['/api/board', '/api/edit'].includes(path))) {
@@ -93,12 +95,20 @@ function requestFromAdmin(path, opts = {}) {
     const channel = new MessageChannel();
     const close = () => {
       clearTimeout(timeout);
+      signal?.removeEventListener('abort', abort);
+      channel.port1.onmessage = null;
       channel.port1.close();
+    };
+    const abort = () => {
+      // The owner relay may have committed this edit. A retry keeps the original operation ID.
+      close();
+      reject(signal.reason);
     };
     const timeout = setTimeout(() => {
       close();
       reject(Error('The admin session did not respond. Refresh before saving again.'));
     }, 35_000);
+    signal?.addEventListener('abort', abort, {once: true});
     channel.port1.onmessage = event => {
       close();
       const {status, data} = event.data || {};

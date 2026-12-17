@@ -16,6 +16,7 @@ const graphKinds = {
 };
 const graphDecisionRelation = 'recorded a decision';
 const graphIdentifier = '(?:[1-9][0-9]{0,17}|pending-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})';
+const graphFactSearch = new RegExp('^(?:fact\\s*)?#(' + graphIdentifier + ')$');
 const graphOutcomeRelation = new RegExp('^recorded an outcome for decision #(' + graphIdentifier + ')$');
 const graphEvidenceReference = new RegExp('#(' + graphIdentifier + ')(?:@([0-9a-f]{16}))?(?=[,\\s]|$)', 'g');
 const graphDateFields = {valid_from: 'Valid from', valid_until: 'Valid until', last_verified: 'Last verified'};
@@ -45,16 +46,19 @@ function graphResolvedFactId(board, id) {
   return /^[1-9][0-9]{0,17}$/.test(assigned) ? assigned : id;
 }
 
-function graphDecisionLedger(facts, project = '') {
-  const decisions = new Map();
+function graphNewestFirst(facts) {
   const order = new Map(facts.map((fact, index) => [graphId(fact), index]));
-  const newest = (a, b) => {
+  return (a, b) => {
     const left = graphId(a), right = graphId(b);
     const leftPending = left.startsWith('pending-'), rightPending = right.startsWith('pending-');
     if (leftPending !== rightPending) return Number(rightPending) - Number(leftPending);
     if (!leftPending) return graphCompareIds(b, a);
     return order.get(right) - order.get(left);
   };
+}
+
+function graphDecisionLedger(facts, project = '', newest = graphNewestFirst(facts)) {
+  const decisions = new Map();
   for (const fact of facts) {
     if (fact.relation !== graphDecisionRelation || (project && project !== fact.subject) ||
         !fact.projects.includes(fact.subject)) continue;
@@ -105,11 +109,26 @@ function graphCatalog(board) {
     const key = graphKey(value);
     return names.get(key) || key;
   }
+  // Keep search text separate from the claims. Indexed aliases help find a
+  // record, but a hit on an alias cannot create a relationship.
+  const keywords = new Map(), aliases = new Map();
+  for (const [key, entity] of index) {
+    const terms = [entity.name, ...(entity.aliases || [])].map(graphKey).join('\0');
+    aliases.set(key, terms);
+    for (const rawId of entity.fact_ids || []) {
+      const id = String(rawId);
+      if (!keywords.has(id)) keywords.set(id, []);
+      keywords.get(id).push(terms);
+    }
+  }
   const factsById = new Map(), byProject = new Map();
   const facts = board.facts.map(fact => {
     const row = {fact, id: graphId(fact), subject: keyFor(fact.subject), object: keyFor(fact.object),
       relation: graphKey(fact.relation), text: [graphFactLabel(fact), fact.subject, fact.relation, fact.object, fact.source,
         ...fact.projects].map(graphKey).join('\0')};
+    const extra = new Set(keywords.get(row.id));
+    for (const key of [row.subject, row.object]) if (aliases.has(key)) extra.add(aliases.get(key));
+    if (extra.size) row.text += '\0' + [...extra].join('\0');
     factsById.set(row.id, fact);
     for (const name of new Set(fact.projects)) {
       if (!byProject.has(name)) byProject.set(name, []);
@@ -117,38 +136,36 @@ function graphCatalog(board) {
     }
     return row;
   });
-  const decisions = graphDecisionLedger(board.facts);
-  const catalog = {index, names, projectNames, factsById, byProject, facts, decisions};
+  const newest = graphNewestFirst(board.facts);
+  const decisions = graphDecisionLedger(board.facts, '', newest);
+  const catalog = {index, names, projectNames, factsById, byProject, facts, decisions, newest};
   graphCatalogs.set(board, catalog);
   return catalog;
 }
 
 function graphModel(board, {scope = '', query = '', dates = 'all', today = graphToday()} = {}) {
-  const {index, names, projectNames, factsById, byProject, facts, decisions: ledger} = graphCatalog(board);
+  const {index, names, projectNames, factsById, byProject, facts, decisions: ledger, newest} = graphCatalog(board);
   const nodes = new Map();
   const decisions = scope ? ledger.filter(decision => decision.fact.subject === scope) : ledger;
   const decisionsById = new Map(decisions.map(d => [graphId(d.fact), d]));
   const outcomesById = new Map(decisions.flatMap(d => d.outcomes.map(f => [graphId(f), d])));
   const match = graphKey(query);
-  const hit = value => graphKey(value).includes(match);
-  const matchedIds = new Set();
-  if (match) {
-    for (const entity of index.values()) {
-      if ([entity.name, ...(entity.aliases || [])].some(hit)) {
-        for (const id of entity.fact_ids || []) matchedIds.add(String(id));
-      }
-    }
-  }
+  const idMatch = graphFactSearch.exec(match);
+  const exactId = idMatch && graphResolvedFactId(board, idMatch[1]);
+  const terms = [...new Set(match.split(' '))];
   const scoped = scope ? byProject.get(scope) || [] : facts;
   const dateMatches = scoped.filter(({fact}) => {
     const status = graphStatus(fact, today);
     return dates === 'active' ? !['scheduled', 'expired'].includes(status) : dates === 'all' || dates === status;
   });
-  const matches = dateMatches.filter(row => !match || matchedIds.has(row.id) || row.text.includes(match));
+  // Combine project, name and source terms in any order. Keep pasted fact
+  // numbers exact so #12 never selects #123 or a decision referencing #12.
+  const matches = !match ? dateMatches : dateMatches.filter(row =>
+    exactId ? row.id === exactId : terms.every(term => row.text.includes(term)));
   const matchIds = new Set(matches.map(row => row.id));
   const dateIds = new Set(dateMatches.map(row => row.id));
   const subjects = new Set(scoped.map(row => row.subject));
-  const claims = new Map(), edgeMap = new Map();
+  const claims = new Map(), edgeMap = new Map(), projectCounts = new Map();
 
   function createNode(key, name, kind, meta = {}) {
     if (!nodes.has(key)) nodes.set(key, {key, name, kind, relations: [], mentions: [], linked: [], ...meta});
@@ -199,8 +216,9 @@ function graphModel(board, {scope = '', query = '', dates = 'all', today = graph
     if (to) addEdge(from, to, relation, fact);
     else subject.linked.push(fact);
     claims.set(id, [from, to].filter(Boolean).map(node => node.key));
-    for (const name of fact.projects) {
+    for (const name of new Set(fact.projects)) {
       if (scope && scope !== name) continue;
+      projectCounts.set(name, (projectCounts.get(name) || 0) + 1);
       const normalized = graphKey(name);
       const node = entityNode(name, names.get(normalized) || normalized);
       if (node !== to && node !== from && node !== subject) node.linked.push(fact);
@@ -231,8 +249,9 @@ function graphModel(board, {scope = '', query = '', dates = 'all', today = graph
   const sorted = [...nodes.values()].sort((a, b) => b.relations.length - a.relations.length ||
     b.linked.length - a.linked.length || b.mentions.length - a.mentions.length || a.name.localeCompare(b.name));
   return {sorted, nodes, edges: [...edgeMap.values()], matches: matches.map(row => row.fact), scopeCount: scoped.length,
-    claims, factsById, decisions, decisionsById, outcomesById, today};
+    claims, factsById, decisions, decisionsById, outcomesById, today, projectCounts, newest};
 }
+
 
 function graphClusterOrder(nodes) {
   const groups = new Map(Object.keys(graphKinds).map(kind => [kind, []]));
@@ -240,7 +259,7 @@ function graphClusterOrder(nodes) {
   return [...groups].filter(([, members]) => members.length).map(([kind, members]) => ({kind, members}));
 }
 
-function graphClusterSample(groups, limit) {
+function graphClusterSample(groups, limit = Infinity) {
   const size = groups.reduce((sum, group) => sum + group.members.length, 0);
   const sample = [];
   for (let depth = 0; sample.length < Math.min(limit, size); depth++) {
@@ -270,105 +289,168 @@ function graphOverviewNodes(model, {limit, scopedProject, query, maxGroups}) {
   return sorted;
 }
 
-function graphOverviewLayout(model, {width, height, query = '', scope = ''}) {
-  const compact = width < 508;
-  const total = compact ? 10 : width < 720 ? 14 : 18;
-  const maxGroups = compact ? 8 : height < 425 ? 9 : undefined;
-  const chosen = graphOverviewNodes(model, {limit: total, scopedProject: scope, query, maxGroups});
-  const drawn = new Set(chosen.map(node => node.key));
-  const candidates = new Map(graphClusterOrder(model.sorted).map(({kind, members}) => [kind, members.slice(0, 22)]));
-  function linksInView(node) {
-    let links = 0;
-    for (const edge of node.relations) {
-      const other = edge.from === node ? edge.to : edge.from;
-      if (other !== node && drawn.has(other.key)) links++;
-    }
-    return links;
-  }
-  // Within each type, prefer a representative with more recorded links to this overview.
-  for (let i = 1; i < chosen.length; i++) {
-    const original = chosen[i];
-    if ((scope && original.project === scope) || (query && graphKey(original.name) === graphKey(query))) continue;
-    drawn.delete(original.key);
-    let best = original, bestCount = linksInView(original);
-    for (const node of candidates.get(original.kind)) {
-      if (drawn.has(node.key)) continue;
-      const links = linksInView(node);
-      if (links > bestCount) { best = node; bestCount = links; }
-    }
-    chosen[i] = best;
-    drawn.add(best.key);
-  }
-  const groups = graphClusterOrder(chosen);
-  const columns = Math.min(groups.length, compact ? 2 : 3);
-  const rows = Math.ceil(groups.length / columns);
-  const positions = new Map(), bounds = [];
-  const padding = compact ? 12 : 22, columnGap = compact ? 11 : 19, rowGap = compact ? 17 : 20;
-  const cellW = (width - 2 * padding - (columns - 1) * columnGap) / columns;
-  const cellH = (height - 2 * padding - (rows - 1) * rowGap) / rows;
-  groups.forEach(({kind, members}, groupIndex) => {
-    const x = padding + (groupIndex % columns) * (cellW + columnGap);
-    const y = padding + Math.floor(groupIndex / columns) * (cellH + rowGap);
-    const slots = Math.min(members.length, compact ? 2 : cellW > 201 ? 3 : 2);
-    const maxRows = Math.max(1, Math.floor((cellH - 14) / 62));
-    const visible = members.slice(0, maxRows * slots);
-    const nodeRows = Math.ceil(visible.length / slots);
-    const minX = x + 9, usableW = cellW - 18;
-    const minY = y + (compact ? 25 : 29), usableH = Math.max(compact ? 33 : 36, cellH - (compact ? 42 : 45));
-    bounds.push({kind, x, y, width: cellW, height: cellH});
-    visible.forEach((node, index) => {
-      const row = Math.floor(index / slots);
-      const rowLength = Math.min(slots, visible.length - row * slots);
-      const deltaX = usableW / rowLength;
-      positions.set(node.key, {node, x: minX + deltaX * ((index % slots) + .5),
-        y: minY + usableH * (row + .5) / nodeRows - 6,
-        labelWidth: Math.min(132, deltaX - 3), align: 'below'});
-    });
-  });
-  return {positions, bounds, total: model.sorted.filter(node => node.kind !== 'evidence').length,
-    edges: model.edges.filter(edge => positions.has(edge.from.key) && positions.has(edge.to.key))};
+// A map has one anchor and a page of neighbors. Only real model edges are
+// relationships. Project tags, mentions and search results are navigation.
+function graphDatedCaption(caption, fact, model) {
+  if (!model || !fact) return caption;
+  const status = graphStatus(fact, model.today);
+  return status === 'scheduled' || status === 'expired' ? graphDateStates[status] + ' · ' + caption : caption;
 }
 
-function graphFocusLayout(node, {width, height}, limit) {
-  const compact = width < 508;
-  const neighbors = new Map(), primary = {node, x: width / 2, y: compact ? height * .44 : height * .49,
-    labelWidth: compact ? 111 : 156, align: 'below', primary: true};
+function graphRecordBranch(fact, model, role) {
+  const id = graphId(fact);
+  const decision = model?.decisionsById.get(id);
+  const outcome = model?.outcomesById.get(id);
+  const kind = decision ? 'decision' : outcome ? 'outcome' : 'record';
+  const name = decision?.title || (outcome ? fact.object : graphClaim(fact));
+  const node = {key: '!record:' + id, kind, fact, name};
+  let caption = decision ? 'Decision' : outcome ? 'Outcome' : role === 'mention' ? 'Mention' : graphFactLabel(fact);
+  if (role === 'result' && fact.projects.length) caption += ' · ' + fact.projects.join(', ');
+  return {node, role, caption: graphDatedCaption(caption, fact, model), fact};
+}
+
+function graphRelationBranch(edge, anchor, model) {
+  const node = edge.from === anchor ? edge.to : edge.from;
+  let caption = edge.relation;
+  if (node.kind === 'project') {
+    const count = model?.projectCounts.get(node.project);
+    if (count != null) caption = graphCount(count, 'fact');
+  } else if (node.kind === 'decision' && node.fact) {
+    const decision = model?.decisionsById.get(graphId(node.fact));
+    caption = decision ? 'Decision · ' + graphCount(decision.refs.length, 'citation') : 'Decision';
+  } else if (node.kind === 'outcome') {
+    caption = 'Outcome';
+  } else if (node.kind === 'evidence' && node.fact) {
+    caption = 'Evidence · ' + graphFactLabel(node.fact);
+  } else if (node === edge.from) {
+    caption = edge.relation + ' ' + anchor.name;
+  }
+  const name = node.kind === 'evidence' && node.fact ? graphClaim(node.fact) : node.name;
+  const fact = node.fact || edge.facts[0];
+  if (edge.facts.length === 1) caption = graphDatedCaption(caption, fact, model);
+  return {node, name, role: 'relationship', caption, edge, fact};
+}
+
+function graphConnections(node, model) {
+  const direct = new Set(), seen = new Set();
+  const decisions = [], people = [], records = [], outcomes = [], evidence = [], other = [];
+  // Use one line per neighbor, including the case of several relations to
+  // the same person. The inspector keeps every individual relationship.
   for (const edge of node.relations) {
-    const other = edge.from === node ? edge.to : edge.from;
-    if (other !== node) neighbors.set(other.key, other);
+    const item = graphRelationBranch(edge, node, model);
+    if (item.node === node || direct.has(item.node.key)) continue;
+    direct.add(item.node.key);
+    for (const fact of edge.facts) seen.add(graphId(fact));
+    const target = item.node.kind === 'decision' ? decisions :
+      item.node.kind === 'outcome' ? outcomes : item.node.kind === 'evidence' ? evidence :
+      ['person','organization','project'].includes(item.node.kind) ? people : other;
+    target.push(item);
   }
-  const chosen = graphClusterSample(graphClusterOrder([...neighbors.values()]), limit || (compact ? 6 : 8));
-  const positions = new Map([[node.key, primary]]);
-  const count = chosen.length;
-  const radiusX = Math.max(62, width / 2 - (compact ? 51 : 95));
-  const radiusY = Math.max(75, Math.min(height * .33, height / 2 - 61));
-  chosen.forEach((other, index) => {
-    const a = -Math.PI / 2 + Math.PI * 2 * index / count;
-    positions.set(other.key, {node: other, x: primary.x + radiusX * Math.cos(a), y: primary.y + radiusY * Math.sin(a),
-      labelWidth: compact ? 98 : 144, align: Math.sin(a) < -.5 ? 'above' : 'below'});
-  });
-  return {positions, bounds: [], edges: node.relations.filter(edge => positions.has(edge.from.key) && positions.has(edge.to.key)),
-    total: neighbors.size + 1};
+  for (const [facts, role] of [[node.linked, 'linked'], [node.mentions, 'mention']]) {
+    for (const fact of facts) {
+      const id = graphId(fact);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      records.push(graphRecordBranch(fact, model, role));
+    }
+  }
+  const newest = model?.newest || ((a, b) => graphCompareIds(b, a));
+  for (const group of [decisions, outcomes, records, other]) group.sort((a, b) => newest(a.fact, b.fact));
+  if (node.kind === 'decision') return [...evidence, ...outcomes, ...people, ...other, ...records];
+  // Give recent decisions, names and long-form facts a place on the first
+  // screen. Retain the complete set and page it in a stable order.
+  const groups = [decisions, people, records, other, outcomes, evidence];
+  return graphClusterSample(groups.map(members => ({members})));
 }
 
-function graphEdgeGeometry(from, to, spread = 0) {
-  if (from === to) {
-    const x = from.x, y = from.y;
-    return {path: 'M ' + (x - 15) + ' ' + (y - 13) + ' C ' + (x - 59) + ' ' + (y - 65) + ' ' +
-      (x + 59) + ' ' + (y - 65) + ' ' + (x + 15) + ' ' + (y - 13), x, y: y - 50};
+function graphOverviewData(model, scope, query) {
+  if (query) {
+    return {anchor: null, mode: 'results', branches: model.matches.slice().sort(model.newest)
+      .map(fact => graphRecordBranch(fact, model, 'result'))};
   }
-  const dx = to.x - from.x, dy = to.y - from.y;
-  const distance = Math.hypot(dx, dy) || 1;
-  const x1 = from.x + dx / distance * (from.primary ? 27 : 19);
-  const y1 = from.y + dy / distance * (from.primary ? 27 : 19);
-  const x2 = to.x - dx / distance * (to.primary ? 31 : 22);
-  const y2 = to.y - dy / distance * (to.primary ? 31 : 22);
-  const bend = Math.min(distance * .09, 20) + spread;
-  const cx = (x1 + x2) / 2 - dy / distance * bend;
-  const cy = (y1 + y2) / 2 + dx / distance * bend;
-  return {path: 'M ' + x1 + ' ' + y1 + ' Q ' + cx + ' ' + cy + ' ' + x2 + ' ' + y2,
-    x: (x1 + x2 + 2 * cx) / 4, y: (y1 + y2 + 2 * cy) / 4};
+  const projects = model.sorted.filter(node => node.project && model.projectCounts.has(node.project));
+  const project = projects.find(node => node.project === scope);
+  if (!project && projects.length > 1) {
+    // An owner's name is shown only when that same subject has an explicit
+    // works-on claim for every project in the view.
+    const byOwner = new Map();
+    for (const edge of model.edges) {
+      if (!edge.to.project || graphKey(edge.relation) !== 'works on' || edge.to === edge.from ||
+          !edge.facts.some(f => f.projects.includes(edge.to.project) &&
+            !['expired','scheduled'].includes(graphStatus(f, model.today)))) continue;
+      if (!byOwner.has(edge.from)) byOwner.set(edge.from, new Map());
+      byOwner.get(edge.from).set(edge.to, edge);
+    }
+    const owners = [...byOwner].filter(([, links]) => projects.every(project => links.has(project)));
+    const [anchor, links] = owners.length === 1 ? owners[0] : [null, null];
+    projects.sort((a,b) => model.projectCounts.get(b.project) - model.projectCounts.get(a.project) ||
+      a.name.localeCompare(b.name));
+    return {anchor, mode: 'projects', branches: projects.map(node => anchor ?
+      graphRelationBranch(links.get(node), anchor, model) :
+      {node, role: 'project', caption: graphCount(model.projectCounts.get(node.project), 'fact')})};
+  }
+  const anchor = project || projects[0] || model.sorted.find(node => !node.fact) || model.sorted[0] || null;
+  return {anchor, mode: 'connections', branches: anchor ? graphConnections(anchor, model) : []};
 }
+
+function graphBranchLayout({anchor, mode, branches}, {width, height, page = 0, reveal = ''}, limit) {
+  const stack = width < 535;
+  const maxRows = stack ? Math.floor((height - 72) / 55) : Math.floor((height - 12) / 85) * 2;
+  const capacity = Math.max(1, Math.min(6, maxRows, limit || Infinity));
+  const pageCount = Math.max(1, Math.ceil(branches.length / capacity));
+  const active = reveal ? branches.findIndex(b => b.node.key === reveal) : -1;
+  page = active < 0 ? Math.max(0, Math.min(page, pageCount - 1)) : Math.floor(active / capacity);
+  const offset = page * capacity;
+  const items = branches.slice(offset, offset + capacity);
+  const count = items.length;
+  const padding = stack ? 12 : Math.min(26, width * .027);
+  const indent = Math.min(30, width * .08);
+  const rootW = stack ? width - padding * 2 : Math.min(190, Math.max(142, width * .22));
+  const rootH = stack ? 54 : 108;
+  const root = {node: anchor, primary: true, width: rootW, height: rootH,
+    x: !stack && count === 1 ? width * .27 : width / 2,
+    y: stack && count ? padding + rootH / 2 : height / 2};
+  const positions = new Map();
+  if (anchor) positions.set(anchor.key, root);
+  const perSide = Math.ceil(count / 2);
+  const top = padding + rootH + 4;
+  const rowH = Math.min(90, (height - top - padding + 4) / (count || 1));
+  const leaves = items.map((branch, index) => {
+    const right = count === 1 || index % 2 === 1;
+    const sideCount = right ? Math.max(1, count - perSide) : perSide;
+    const step = Math.min(height / sideCount, 148);
+    const w = stack ? width - padding * 2 - indent : Math.min(250, width * .295);
+    const x = stack ? width / 2 + indent / 2 : right ? width - padding - w / 2 : padding + w / 2;
+    const y = stack ? top + rowH * (index + .5) : height / 2 + step * (Math.floor(index / 2) - (sideCount - 1) / 2);
+    const item = {node: branch.node, branch, x, y, width: w, height: stack ? Math.min(64, rowH - 6) : Math.min(88, step - 16)};
+    positions.set(branch.node.key, item);
+    return item;
+  });
+  return {root, mode, stack, leaves, positions, bounds: [], page, pageCount, offset, capacity,
+    edges: items.flatMap(branch => branch.edge ? [branch.edge] : []), total: branches.length + Number(!!anchor)};
+}
+
+function graphOverviewLayout(model, options) {
+  return graphBranchLayout(graphOverviewData(model, options.scope, options.query), options);
+}
+
+function graphFocusLayout(node, options, limit) {
+  return graphBranchLayout({anchor: node, mode: 'connections', branches: graphConnections(node, options.model)}, options, limit);
+}
+
+function graphBranchPath(root, leaf, stack) {
+  if (stack) {
+    const x = root.x - root.width / 2 + 9;
+    const y = root.y + root.height / 2;
+    return 'M ' + x + ' ' + y + ' V ' + (leaf.y - 10) + ' q 0 10 10 10 H ' + (leaf.x - leaf.width / 2);
+  }
+  const direction = Math.sign(leaf.x - root.x);
+  const x1 = root.x + direction * root.width / 2;
+  const x2 = leaf.x - direction * leaf.width / 2;
+  const middle = (x1 + x2) / 2;
+  return 'M ' + x1 + ' ' + root.y + ' C ' + middle + ' ' + root.y + ' ' + middle + ' ' + leaf.y + ' ' + x2 + ' ' + leaf.y;
+}
+
 
 const graphNS = 'http://www.w3.org/2000/svg';
 const graphMarks = {
@@ -397,7 +479,7 @@ function graphIcon(kind) {
   return svg;
 }
 
-function graphMap(model, selected, edgeKey, callbacks, {scope, query, camera}) {
+function graphMap(model, selected, edgeKey, callbacks, {scope, query, camera, factId = ''}) {
   const surface = el('section', 'atlas-mapping');
   const heading = el('div', 'atlas-map-heading');
   const top = el('div', 'atlas-map-titles');
@@ -425,7 +507,7 @@ function graphMap(model, selected, edgeKey, callbacks, {scope, query, camera}) {
   viewport.setAttribute('aria-label', 'Interactive relationship map');
   viewport.setAttribute('aria-describedby', 'atlas-map-status atlas-map-help');
   viewport.dataset.graphControl = 'viewport';
-  const help = el('p', 'atlas-sr', 'Select a name to focus its connections. Drag the map to pan, or use the arrow keys. Use plus and minus to zoom.');
+  const help = el('p', 'atlas-sr', 'Choose a name for its connections or a fact for its source. Use plus and minus to zoom. When zoomed in, drag or use arrow keys to pan.');
   help.id = 'atlas-map-help';
   const plane = el('div', 'atlas-map-plane');
   viewport.append(plane);
@@ -435,8 +517,8 @@ function graphMap(model, selected, edgeKey, callbacks, {scope, query, camera}) {
   const picker = el('label', 'atlas-map-picker');
   const chooser = el('select');
   chooser.dataset.graphControl = 'chooser';
-  picker.append(el('span', '', 'Focus on'), chooser);
-  chooser.append(option('Choose a record', ''));
+  picker.append(el('span', 'atlas-sr', 'Focus on a record'), chooser);
+  chooser.append(option('Find a connection', ''));
   const titles = new Map();
   for (const node of model.sorted) {
     if (node.fact) titles.set(node.name, (titles.get(node.name) || 0) + 1);
@@ -446,7 +528,8 @@ function graphMap(model, selected, edgeKey, callbacks, {scope, query, camera}) {
     const id = graphId(node.fact);
     return id.startsWith('pending-') ? 'Pending ' + id.slice(8, 16) : graphFactLabel(node.fact);
   };
-  const listed = model.sorted.slice(0, 180);
+  // Keep every named project and all result types within keyboard reach.
+  const listed = model.sorted.filter((node, i) => i < 240 || !['value','record','evidence'].includes(node.kind));
   if (selected && !listed.includes(selected)) listed.push(selected);
   for (const {kind, members} of graphClusterOrder(listed)) {
     const group = el('optgroup');
@@ -464,7 +547,15 @@ function graphMap(model, selected, edgeKey, callbacks, {scope, query, camera}) {
   }
   chooser.value = selected?.key || '';
   chooser.onchange = () => chooser.value ? callbacks.focus(chooser.value, 'chooser') : callbacks.overview();
-  foot.append(picker);
+  const pager = el('div', 'atlas-pager');
+  const previous = button('Previous', 'atlas-control', () => turnPage(-1));
+  const next = button('Next', 'atlas-control', () => turnPage(1));
+  previous.dataset.graphControl = 'previous-page';
+  next.dataset.graphControl = 'next-page';
+  const pageText = el('span', 'atlas-page-count');
+  pageText.setAttribute('aria-live', 'polite');
+  pager.append(previous, pageText, next);
+  foot.append(picker, pager);
   const tools = el('div', 'atlas-map-zoom');
   const minus = button('−', 'atlas-control atlas-zoom', () => changeZoom(-.25));
   const plus = button('+', 'atlas-control atlas-zoom', () => changeZoom(.25));
@@ -482,8 +573,9 @@ function graphMap(model, selected, edgeKey, callbacks, {scope, query, camera}) {
   let width = 0, height = 0, down = null, panAfterTap = false;
   const clamp = (value, low, high) => Math.min(high, Math.max(value, low));
   function updateCamera() {
-    camera.x = clamp(camera.x, -width * camera.scale * .62, width * camera.scale * .62);
-    camera.y = clamp(camera.y, -height * camera.scale * .62, height * camera.scale * .62);
+    const extra = Math.max(0, (camera.scale - 1) / 2);
+    camera.x = clamp(camera.x, -width * extra, width * extra);
+    camera.y = clamp(camera.y, -height * extra, height * extra);
     plane.style.transform = 'translate(' + camera.x + 'px,' + camera.y + 'px) scale(' + camera.scale + ')';
     viewport.classList.toggle('is-zoomed', camera.scale > 1);
     minus.disabled = camera.scale <= .75;
@@ -495,9 +587,17 @@ function graphMap(model, selected, edgeKey, callbacks, {scope, query, camera}) {
   }
   viewport.onpointerdown = event => {
     panAfterTap = false;
-    if (event.button !== 0 || event.target.closest('button, .atlas-edge-hit')) return;
+    if (camera.scale <= 1 || event.button !== 0) return;
     down = {id: event.pointerId, x: event.clientX, y: event.clientY, left: camera.x, top: camera.y};
   };
+  // A magnified card can fill the whole phone. Let a drag start on it,
+  // without treating release as a request to open that record.
+  viewport.addEventListener('click', event => {
+    if (!panAfterTap || !event.detail) return;
+    event.preventDefault();
+    event.stopPropagation();
+    panAfterTap = false;
+  }, true);
   viewport.onpointermove = event => {
     if (down?.id !== event.pointerId) return;
     const x = event.clientX - down.x, y = event.clientY - down.y;
@@ -515,11 +615,19 @@ function graphMap(model, selected, edgeKey, callbacks, {scope, query, camera}) {
   viewport.onpointerup = cancelDrag;
   viewport.onpointercancel = cancelDrag;
   viewport.onlostpointercapture = cancelDrag;
+  viewport.addEventListener('focusin', event => {
+    if (event.target === viewport || camera.scale <= 1) return;
+    const bounds = viewport.getBoundingClientRect(), rect = event.target.getBoundingClientRect();
+    const offset = (min, max) => min < 0 ? -min : max > 0 ? -max : 0;
+    camera.x += offset(rect.left - bounds.left - 6, rect.right - bounds.right + 6);
+    camera.y += offset(rect.top - bounds.top - 6, rect.bottom - bounds.bottom + 6);
+    updateCamera();
+  });
   viewport.onkeydown = event => {
     if (event.target !== viewport || event.metaKey || event.ctrlKey || event.altKey) return;
     const step = 35;
     const keys = {ArrowRight: ['x', -step], ArrowLeft: ['x', step], ArrowUp: ['y', step], ArrowDown: ['y', -step]};
-    if (Object.hasOwn(keys, event.key)) {
+    if (camera.scale > 1 && Object.hasOwn(keys, event.key)) {
       const [axis, delta] = keys[event.key];
       camera[axis] += delta;
       updateCamera();
@@ -529,119 +637,150 @@ function graphMap(model, selected, edgeKey, callbacks, {scope, query, camera}) {
     event.preventDefault();
   };
 
-  function paint() {
-    const rect = viewport.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
-    const nextWidth = Math.round(rect.width), nextHeight = Math.round(rect.height);
-    if (nextWidth === width && nextHeight === height) return;
-    width = nextWidth;
-    height = nextHeight;
-    const size = {width, height};
-    const layout = selected ? graphFocusLayout(selected, size) : graphOverviewLayout(model, {...size, scope, query});
-    const possible = layout.total;
-    const visible = layout.positions.size;
-    const shown = graphNumber.format(visible) + ' of ' + graphCount(possible, 'record') + ' on map';
-    description.textContent = selected ? 'Focused on ' + selected.name + (visible < possible ? ' · ' + shown : '') :
-      visible < possible ? shown : graphCount(visible, 'record') + ' on map';
+  const data = selected ? {anchor: selected, mode: 'connections', branches: graphConnections(selected, model)}
+    : graphOverviewData(model, scope, query);
+  const {anchor, mode, branches} = data;
+  viewport.style.setProperty('--map-rows', String(Math.min(6, Math.max(1, branches.length))));
+  const matchesSelection = branch => !!(
+    (edgeKey && branch.edge?.key === edgeKey) ||
+    (factId && (branch.fact && graphId(branch.fact) === factId || branch.edge?.facts.some(f => graphId(f) === factId)))
+  );
+  const active = branches.find(matchesSelection);
+  let reveal = active?.node.key || '';
+  let layout;
+
+  function turnPage(step) {
+    if (!layout) return;
+    Object.assign(camera, {scale: 1, x: 0, y: 0, page: layout.page + step});
+    reveal = '';
+    paint(true);
+    if (document.activeElement === document.body || document.activeElement?.disabled) {
+      (step < 0 ? next : previous).focus({preventScroll: true});
+    }
+  }
+  const openNode = node => callbacks.focus(node.key, 'node:' + node.key);
+  function openBranch(branch) {
+    const {node, role, fact} = branch;
+    if (fact && (role !== 'relationship' || ['evidence', 'value', 'outcome'].includes(node.kind))) {
+      if (callbacks.inspectFact) return callbacks.inspectFact(fact);
+      if (typeof graphInspect === 'function') return graphInspect('fact', graphId(fact));
+    }
+    openNode(node);
+  }
+  function describe() {
+    const count = branches.length;
+    const label = mode === 'projects' ? 'project' : mode === 'results' ? 'result' : 'connection';
+    const range = layout.pageCount > 1 ?
+      (layout.offset + 1) + '–' + (layout.offset + layout.leaves.length) + ' of ' : '';
+    const rootName = anchor?.name || (mode === 'results' ? query : 'Projects');
+    const summary = graphCount(count, label);
+    title.textContent = mode === 'projects' ? 'Project map' : mode === 'results' ? 'Matching facts' :
+      anchor ? graphKinds[anchor.kind].label : rootName;
+    title.title = title.textContent;
+    description.textContent = mode === 'projects' ? 'Choose a project to see its connections.' :
+      count ? range + summary : 'No other connections in this view.';
+    pager.hidden = layout.pageCount <= 1;
+    previous.disabled = !layout.page;
+    next.disabled = layout.page === layout.pageCount - 1;
+    pageText.textContent = (layout.page + 1) + ' / ' + layout.pageCount;
+    pageText.setAttribute('aria-label', 'Page ' + (layout.page + 1) + ' of ' + layout.pageCount);
+    let caption = summary;
+    if (mode === 'projects' && anchor) caption = 'Works on ' + summary;
+    else if (anchor?.fact) caption = graphFactLabel(anchor.fact);
+    else if (model.projectCounts.has(anchor?.project)) caption = graphCount(model.projectCounts.get(anchor.project), 'fact');
+    else if (anchor) {
+      const facts = [...anchor.linked, ...anchor.mentions, ...anchor.relations.flatMap(edge => edge.facts)];
+      caption = graphCount(new Set(facts.map(graphId)).size, 'fact');
+    }
+    return {name: rootName, caption};
+  }
+  function drawLink(svg, leaf) {
+    const {root, stack} = layout;
+    const {edge} = leaf.branch;
+    const highlighted = matchesSelection(leaf.branch);
+    const group = graphSvg('g', {class: 'atlas-edge' + (highlighted ? ' is-selected' : '')});
+    const path = graphBranchPath(root, leaf, stack);
+    const x = leaf.x + leaf.width * .5 * (stack || leaf.x > root.x ? -1 : 1);
+    const y = leaf.y;
+    group.append(graphSvg('path', {class: 'atlas-edge-line', d: path}),
+      graphSvg('circle', {class: 'atlas-edge-dot', cx: x, cy: y, r: 3.2}));
+    if (edge) {
+      const phrase = edge.from.name + ' ' + edge.relation + ' ' + edge.to.name;
+      const label = graphSvg('title');
+      label.textContent = phrase;
+      // In the compact tree only the final turn is unique. Ignore the shared
+      // trunk so tapping it cannot select an unrelated branch.
+      const hit = graphSvg('path', {class: 'atlas-edge-hit', d: stack ? 'M ' + (x - 16) + ' ' + y + ' H ' + x : path,
+        role: 'button', tabindex: 0, 'aria-label': 'Inspect ' + phrase});
+      hit.dataset.graphControl = 'edge:' + edge.key;
+      hit.addEventListener('click', () => callbacks.inspectEdge(edge));
+      hit.addEventListener('keydown', event => {
+        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); callbacks.inspectEdge(edge); }
+      });
+      group.append(label, hit);
+    } else {
+      group.classList.add('is-context');
+      group.setAttribute('aria-hidden', 'true');
+    }
+    svg.append(group);
+    return group;
+  }
+  function drawNode(location, rootInfo, link) {
+    const {node, branch, primary} = location;
+    const info = primary ? rootInfo : branch;
+    const context = node ? qualifier(node) : '';
+    const name = info.name || node.name;
+    const kind = node?.kind || (mode === 'projects' ? 'project' : 'record');
+    const caption = context && !info.caption.includes(context) ? info.caption + ' · ' + context : info.caption;
+    const item = !node ? el('div', 'atlas-node') : button('', 'atlas-node', () => {
+      if (!primary) openBranch(branch);
+      else if (selected) callbacks.details();
+      else openNode(node);
+    });
+    if (node) item.dataset.graphControl = 'node:' + node.key;
+    item.dataset.kind = kind;
+    item.title = name + ' · ' + caption;
+    if (node) item.setAttribute('aria-label', name + ', ' + graphKinds[kind].label + ', ' + caption);
+    if (primary) {
+      item.classList.add('atlas-hub');
+      if (selected) item.setAttribute('aria-current', 'true');
+    } else {
+      if (matchesSelection(branch)) item.classList.add('is-selected');
+      item.onmouseenter = item.onfocus = () => link.classList.add('is-active');
+      item.onmouseleave = item.onblur = () => link.classList.remove('is-active');
+    }
+    Object.assign(item.style, {left: location.x + 'px', top: location.y + 'px',
+      width: location.width + 'px', height: location.height + 'px'});
+    const symbol = el('span', 'atlas-node-symbol');
+    symbol.append(graphIcon(kind));
+    const copy = el('span', 'atlas-node-copy');
+    copy.append(el('span', 'atlas-node-name', name), el('span', 'atlas-node-caption', caption));
+    item.append(symbol, copy);
+    plane.append(item);
+  }
+
+  function paint(force = false) {
+    const w = viewport.clientWidth, h = viewport.clientHeight;
+    if (!w || !h || (force !== true && w === width && h === height)) return;
+    const previousFocus = plane.contains(document.activeElement) ? document.activeElement.dataset.graphControl : '';
+    if (!reveal && previousFocus?.startsWith('node:')) reveal = previousFocus.slice(5);
+    width = w;
+    height = h;
+    layout = graphBranchLayout(data, {width, height, page: camera.page, reveal});
+    camera.page = layout.page;
+    reveal = '';
+    const rootInfo = describe();
     plane.replaceChildren();
+    plane.classList.toggle('is-stacked', layout.stack);
     plane.style.width = width + 'px';
     plane.style.height = height + 'px';
-    for (const bounds of layout.bounds) {
-      const cluster = el('div', 'atlas-cluster');
-      cluster.dataset.kind = bounds.kind;
-      cluster.style.left = bounds.x + 'px';
-      cluster.style.top = bounds.y + 'px';
-      cluster.style.width = bounds.width + 'px';
-      cluster.style.height = bounds.height + 'px';
-      cluster.append(el('span', '', graphKinds[bounds.kind].group));
-      cluster.setAttribute('aria-hidden', 'true');
-      plane.append(cluster);
-    }
-    const svg = graphSvg('svg', {class: 'atlas-map-links', width, height, viewBox: '0 0 ' + width + ' ' + height,
-      'aria-hidden': 'true'});
-    const defs = graphSvg('defs');
-    for (const [name, cls] of [['atlas-arrow', 'atlas-arrow'], ['atlas-arrow-active', 'atlas-arrow-active']]) {
-      const marker = graphSvg('marker', {id: name, markerWidth: 6, markerHeight: 6, orient: 'auto', refX: 4.6, refY: 2.5});
-      marker.append(graphSvg('path', {class: cls, d: 'M 0 0 L 5 2.5 L 0 5 Z'}));
-      defs.append(marker);
-    }
-    svg.append(defs);
+    const svg = graphSvg('svg', {class: 'atlas-map-links', width, height, viewBox: '0 0 ' + width + ' ' + height});
     plane.append(svg);
-    const labels = [], pathCount = new Map();
-    const edges = [...layout.edges].sort((a, b) => Number(b.key === edgeKey) - Number(a.key === edgeKey) ||
-      b.facts.length - a.facts.length || a.relation.localeCompare(b.relation));
-    const cap = selected ? 24 : width < 508 ? 15 : 22;
-    for (const edge of edges.slice(0, cap)) {
-      const from = layout.positions.get(edge.from.key), to = layout.positions.get(edge.to.key);
-      const pair = [edge.from.key, edge.to.key].sort().join('\n');
-      const offset = pathCount.get(pair) || 0;
-      pathCount.set(pair, offset + 1);
-      const active = edge.key === edgeKey;
-      const points = graphEdgeGeometry(from, to, offset * (offset % 2 ? 15 : -10));
-      const group = graphSvg('g', {class: 'atlas-edge' + (active ? ' is-selected' : '')});
-      const stroke = graphSvg('path', {class: 'atlas-edge-line', d: points.path,
-        'marker-end': 'url(#' + (active ? 'atlas-arrow-active' : 'atlas-arrow') + ')'});
-      const select = graphSvg('path', {class: 'atlas-edge-hit', d: points.path});
-      const phrase = edge.from.name + ' ' + edge.relation + ' ' + edge.to.name;
-      group.append(stroke, select, graphSvg('title'));
-      group.lastChild.textContent = phrase;
-      select.addEventListener('click', () => { if (!panAfterTap) callbacks.inspectEdge(edge); });
-      svg.append(group);
-      labels.push({edge, points, active, phrase});
-    }
-    const labelBoxes = [];
-    for (const {edge, points, active, phrase} of labels) {
-      if (labelBoxes.length >= (selected ? 10 : width < 508 ? 4 : 6) && !active) continue;
-      const relation = clip(edge.relation, width < 508 ? 21 : 29);
-      const half = Math.max(26, relation.length * (width < 508 ? 2.65 : 2.85) + 8);
-      const offsets = [[0, 0], [0, -16], [0, 16], [12, -16], [-12, 16], [18, 0], [-18, 0]];
-      const box = offsets.map(([dx, dy]) => ({
-        x: clamp(points.x + dx, half + 4, width - half - 4), y: clamp(points.y + dy, 15, height - 15), half
-      })).find(candidate => {
-        if (active) return true;
-        const blocked = [...layout.positions.values()].some(position => {
-          const xDistance = Math.abs(position.x - candidate.x);
-          const icon = Math.abs(position.y - candidate.y) < 27 && xDistance < candidate.half + 17;
-          const captionY = position.y + (position.align === 'above' ? -32 : 32);
-          const captionWidth = Math.min(position.labelWidth, position.node.name.length * (width < 508 ? 5.45 : 6));
-          const caption = Math.abs(captionY - candidate.y) < 18 && xDistance < candidate.half + captionWidth / 2;
-          return icon || caption;
-        });
-        return !blocked && !labelBoxes.some(other => Math.abs(other.y - candidate.y) < 22 &&
-          Math.abs(other.x - candidate.x) < other.half + candidate.half + 4);
-      });
-      if (!box) continue;
-      if (Math.hypot(points.x - box.x, points.y - box.y) > 7) {
-        svg.append(graphSvg('line', {class: 'atlas-label-leader', x1: points.x, y1: points.y, x2: box.x, y2: box.y}));
-      }
-      labelBoxes.push(box);
-      const b = button(relation, 'atlas-edge-label' + (active ? ' is-selected' : ''), () => callbacks.inspectEdge(edge));
-      b.title = phrase;
-      b.dataset.graphControl = 'edge:' + edge.key;
-      b.setAttribute('aria-label', 'Inspect ' + phrase);
-      b.style.left = box.x + 'px';
-      b.style.top = box.y + 'px';
-      plane.append(b);
-    }
-    for (const location of layout.positions.values()) {
-      const node = location.node;
-      const b = button('', 'atlas-node ' + location.align, () => callbacks.focus(node.key, 'node:' + node.key));
-      b.dataset.graphControl = 'node:' + node.key;
-      b.dataset.kind = node.kind;
-      const context = qualifier(node);
-      b.title = node.name + (context ? ' · ' + context : '');
-      b.setAttribute('aria-label', node.name + ', ' + graphKinds[node.kind].label + (context ? ', ' + context : ''));
-      if (location.primary) b.setAttribute('aria-current', 'true');
-      b.style.left = location.x + 'px';
-      b.style.top = location.y + 'px';
-      b.style.setProperty('--node-label-width', location.labelWidth + 'px');
-      const symbol = el('span', 'atlas-node-symbol');
-      symbol.append(graphIcon(node.kind));
-      const caption = context ? clip(node.name, 25) + ' · ' + context.replace('Fact ', '') : node.name;
-      b.append(symbol, el('span', 'atlas-node-caption', caption));
-      plane.append(b);
-    }
+    drawNode(layout.root, rootInfo);
+    for (const leaf of layout.leaves) drawNode(leaf, rootInfo, drawLink(svg, leaf));
     updateCamera();
+    if (previousFocus) [...plane.querySelectorAll('[data-graph-control]')].find(
+      item => item.dataset.graphControl === previousFocus)?.focus({preventScroll: true});
   }
   const observer = new ResizeObserver(paint);
   observer.observe(viewport);

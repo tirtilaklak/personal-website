@@ -40,6 +40,8 @@ function routeHash(destination, scope, {fact, node, task} = {}) {
 function taskSearch(task, search) {
   if (!search) return true;
   const needle = search.toLowerCase();
+  const exact = /^task\s*#?([1-9][0-9]{0,17})$/.exec(needle);
+  if (exact) return String(task.id) === exact[1];
   return [task.project || 'Unassigned', task.brief, task.state, statuses[task.state], task.answer]
     .some(value => String(value ?? '').toLowerCase().includes(needle));
 }
@@ -49,21 +51,65 @@ function visibleTasks(tasks, {search = '', scope = '', filter = 'open'} = {}) {
     (filter === 'all' || (filter === 'open' ? task.state !== 'done' : task.state === filter)));
 }
 
+function availableToday(fact, today) {
+  return (!fact.valid_from || fact.valid_from <= today) && (!fact.valid_until || fact.valid_until >= today);
+}
+
 function usefulProjectFacts(facts, name, today) {
   const rows = facts.filter(fact => {
     const relation = fact.relation.trim().toLowerCase();
-    return fact.projects.includes(name) && (!fact.valid_from || fact.valid_from <= today) &&
-      (!fact.valid_until || fact.valid_until >= today) &&
+    return fact.projects.includes(name) && availableToday(fact, today) &&
       relation !== 'recorded a decision' && !relation.startsWith('recorded an outcome for decision #') &&
       relation !== 'entity type' &&
       !(relation === 'works on' && fact.object.toLowerCase() === name.toLowerCase());
   });
   // Prefer notes specific to this project. IDs order saved records without assigning dates.
-  const byLatest = (left, right) => String(right.id).length - String(left.id).length ||
-    String(right.id).localeCompare(String(left.id));
+  // Pending IDs are random. Use their insertion order, as in the graph ledger.
+  rows.reverse();
+  const byLatest = (left, right) => {
+    const a = String(left.id), b = String(right.id);
+    if (a.startsWith('pending-') && b.startsWith('pending-')) return 0;
+    return b.length - a.length || b.localeCompare(a);
+  };
   rows.sort((left, right) => left.projects.length - right.projects.length || byLatest(left, right));
   const goal = rows.find(fact => fact.projects.length === 1 && /\b(goal|priority|milestone)\b/i.test(fact.relation));
   return goal ? [goal, ...rows.filter(fact => fact !== goal)].slice(0, 3) : rows.slice(0, 3);
+}
+
+function taskRank(task) {
+  const index = taskOrder.indexOf(task.state);
+  return index < 0 ? taskOrder.length : index;
+}
+
+// One pass over the workspace. Counts include all linked records, just like
+// the graph. Previews and briefs use current or undated records only.
+function projectSummaries(names, tasks, facts, ledger, today) {
+  const groups = new Map(names.map(name => [name, {name, tasks: [], facts: [], decisions: []}]));
+  for (const task of tasks) groups.get(task.project)?.tasks.push(task);
+  for (const fact of facts) {
+    for (const name of new Set(fact.projects)) groups.get(name)?.facts.push(fact);
+  }
+  for (const item of ledger) {
+    const group = groups.get(item.fact.subject);
+    if (!group || !item.fact.projects.includes(group.name) || !availableToday(item.fact, today)) continue;
+    group.decisions.push({...item, outcomes: item.outcomes.filter(outcome =>
+      outcome.projects.includes(group.name) && availableToday(outcome, today))});
+  }
+  for (const group of groups.values()) {
+    group.highlights = usefulProjectFacts(group.facts, group.name, today);
+    group.open = visibleTasks(group.tasks).sort((a, b) => taskRank(a) - taskRank(b));
+  }
+  return [...groups.values()];
+}
+
+function projectPreview({open, decisions, highlights}) {
+  if (open.length) return {label: statuses[open[0].state] || open[0].state, text: open[0].brief};
+  const latest = decisions[0];
+  if (latest?.outcomes.length) return {label: 'Outcome', text: latest.outcomes[0].object};
+  if (latest) return {label: 'Decision', text: latest.title};
+  const fact = highlights[0];
+  if (!fact) return null;
+  return {label: 'Saved fact', text: [fact.subject, fact.relation, fact.object].join(' ')};
 }
 
 function formatProjectBrief(name, tasks, highlights, latest) {
@@ -73,11 +119,7 @@ function formatProjectBrief(name, tasks, highlights, latest) {
   };
   const lines = [name, '', 'Open tasks'];
   const open = visibleTasks(tasks, {scope: name});
-  const rank = task => {
-    const index = taskOrder.indexOf(task.state);
-    return index < 0 ? taskOrder.length : index;
-  };
-  const ordered = open.sort((left, right) => rank(left) - rank(right));
+  const ordered = open.sort((left, right) => taskRank(left) - taskRank(right));
   for (const task of ordered.slice(0, 8)) {
     const label = /^[1-9]\d{0,17}$/.test(String(task.id)) ? '#' + task.id + ' · ' : '';
     lines.push('- ' + label + (statuses[task.state] || task.state) + ' · ' + compact(task.brief, 240));

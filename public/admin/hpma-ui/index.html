@@ -6,7 +6,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="color-scheme" content="light">
-  <meta name="theme-color" content="#f6f5f0">
+  <meta name="theme-color" content="#f5f8f7">
   <title>HPMA · Projects</title>
   <link rel="stylesheet" href="./style.css">
   <link rel="stylesheet" href="./graph.css">
@@ -39,25 +39,33 @@
     </aside>
     <main id="main" tabindex="-1">
       <header class="topline">
+        <div class="mobile-filter" id="mobile-filter" hidden><select id="mobile-project" aria-label="Project"></select></div>
         <nav id="breadcrumb" aria-label="Breadcrumb">Workspace</nav>
         <div class="sync">
-          <button id="sync-history" class="sync-history" type="button" aria-label="Connection and recent saves" disabled><span id="sync-label" role="status">Opening workspace…</span></button>
+          <button id="sync-history" class="sync-history" type="button" aria-label="Connection and recent saves" title="View recent saves" disabled>
+            <span id="sync-label" role="status">Opening workspace…</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5v5h5m-5 0a9 9 0 1 1 2 8M12 7v5l3 2"/></svg>
+          </button>
           <button class="icon-btn" id="refresh" type="button" aria-label="Refresh workspace" title="Refresh workspace">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 8a8 8 0 1 0 .15 7.7M20 3v5h-5"/></svg>
           </button>
         </div>
       </header>
       <div id="notice" class="notice" role="status" hidden></div>
-      <div class="mobile-filter" id="mobile-filter" hidden><label for="mobile-project">Project</label><select id="mobile-project"></select></div>
       <div class="page-head">
         <div class="page-title"><h1 id="heading" tabindex="-1">Projects</h1><p class="summary" id="summary" hidden></p></div>
         <div class="head-actions">
           <button type="button" id="secondary" class="button" hidden></button>
+          <button type="button" id="quick-fact" class="button" hidden>New fact</button>
           <button type="button" id="primary" class="button primary" hidden></button>
         </div>
       </div>
       <div class="toolbar" id="toolbar" hidden>
-        <label class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.4 15.4 4.6 4.6"/></svg><input type="search" id="search" aria-label="Search workspace"></label>
+        <label class="search">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.4 15.4 4.6 4.6"/></svg>
+          <input type="search" id="search" aria-label="Search workspace" aria-keyshortcuts="/" autocomplete="off" autocapitalize="none" spellcheck="false">
+          <kbd aria-hidden="true">/</kbd>
+        </label>
         <div id="tools"></div>
       </div>
       <div id="content" aria-busy="true"></div>
