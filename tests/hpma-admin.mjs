@@ -430,3 +430,18 @@ test('the embedded graph has the full model and distinguishes Drive updates from
     assert.deepEqual(Array.from(describe({type,changes:{facts:1}})),[title,'1 fact']);
   }
 });
+
+test('a signed-out owner leaves no HPMA draft under the redirected frame address', async () => {
+  const code = await readFile(new URL('../public/admin/hpma-ui/save-state.js', import.meta.url),'utf8');
+  for (const pathname of ['/admin/hpma-ui/', '/admin/hpma-ui/index.html']) {
+    const key = runInNewContext(code + '\nsaveStorageKey;', {location:{pathname}});
+    const fixture = ownerWatcher();
+    fixture.persisted.set(key,'fixture submitted while signed in');
+    fixture.start();
+    fixture.callback()(fixture.owner);
+    assert.equal(fixture.persisted.get(key),'fixture submitted while signed in');
+    fixture.client.currentUser = null;
+    fixture.callback()(null);
+    assert.deepEqual([...fixture.persisted],[['unrelated','retain']]);
+  }
+});

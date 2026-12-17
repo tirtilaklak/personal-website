@@ -144,8 +144,12 @@ function watchAdminOwner(client, subscribe, isOwner, onChange, browser = window)
     if (!nextIdentity || (identity && nextIdentity !== identity)) {
       owner?.abort();
       owner = undefined;
-      try { browser.sessionStorage.removeItem(hpmaPendingSaveKey); }
-      catch { /* Session storage can be disabled. */ }
+      // The host redirects index.html to its containing directory. Older tabs
+      // can retain either pathname, even after the workspace frame unmounts.
+      for (const key of [hpmaPendingSaveKey, hpmaPendingSaveKey.replace(/index\.html$/, '')]) {
+        try { browser.sessionStorage.removeItem(key); }
+        catch { /* Session storage can be disabled. */ }
+      }
     }
     identity = nextIdentity;
     if (identity && !owner) owner = new AbortController();
