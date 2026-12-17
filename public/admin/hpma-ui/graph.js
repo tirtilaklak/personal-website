@@ -38,7 +38,7 @@ const graphCompareIds = (a, b) => {
   const left = graphId(a), right = graphId(b);
   return left.length - right.length || left.localeCompare(right);
 };
-const graphFactLabel = fact => /^pending-/.test(graphId(fact)) ? 'Pending fact' : 'Fact #' + graphId(fact);
+const graphFactLabel = fact => /^pending-/.test(graphId(fact)) ? 'Saved in cloud' : 'Fact #' + graphId(fact);
 const graphClaim = fact => [fact.subject, fact.relation, fact.object].join(' ');
 function graphResolvedFactId(board, id) {
   const aliases = board.rowAliases?.graph;
@@ -297,6 +297,12 @@ function graphDatedCaption(caption, fact, model) {
   return status === 'scheduled' || status === 'expired' ? graphDateStates[status] + ' · ' + caption : caption;
 }
 
+function graphSuggestionLabel(node) {
+  // Identical values may describe different people. Preserve the claim behind each.
+  if (node.kind === 'value' && node.fact) return node.fact.subject + ' · ' + node.fact.relation;
+  return graphKinds[node.kind].label;
+}
+
 function graphRecordBranch(fact, model, role) {
   const id = graphId(fact);
   const decision = model?.decisionsById.get(id);
@@ -524,9 +530,9 @@ function graphMap(model, selected, edgeKey, callbacks, {scope, query, camera, fa
     if (node.fact) titles.set(node.name, (titles.get(node.name) || 0) + 1);
   }
   const qualifier = node => {
-    if (!node.fact || titles.get(node.name) < 2) return '';
+    if (!node.fact || !(titles.get(node.name) > 1)) return '';
     const id = graphId(node.fact);
-    return id.startsWith('pending-') ? 'Pending ' + id.slice(8, 16) : graphFactLabel(node.fact);
+    return id.startsWith('pending-') ? 'ID ' + id.slice(8, 16) : graphFactLabel(node.fact);
   };
   // Keep every named project and all result types within keyboard reach.
   const listed = model.sorted.filter((node, i) => i < 240 || !['value','record','evidence'].includes(node.kind));

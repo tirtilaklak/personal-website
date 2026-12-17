@@ -1188,7 +1188,7 @@ function graphInspector(model, focused, state) {
         symbol.dataset.kind = node.kind;
         symbol.append(graphIcon(node.kind));
         const copy = el('span', 'atlas-record-copy');
-        copy.append(el('span', 'atlas-record-title', node.name), el('span', 'atlas-record-caption', graphKinds[node.kind].label));
+        copy.append(el('span', 'atlas-record-title', node.name), el('span', 'atlas-record-caption', graphSuggestionLabel(node)));
         item.append(symbol, copy);
         return item;
       }));
